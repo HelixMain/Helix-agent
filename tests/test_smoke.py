@@ -137,33 +137,47 @@ class CallSignallingTests(unittest.TestCase):
         self.assertIsNone(agent.parse_call_signal("please call me for a voice call"))
         self.assertIsNone(agent.parse_call_signal("webrtc voip offer sdp"))
 
-    def test_structured_json_signalling(self):
-        signal = agent.parse_call_signal(json.dumps({"type": "voice-offer", "call_id": "c1", "sdp": "v=0"}))
-        self.assertEqual(signal, {"type": "voice-offer", "call_id": "c1", "sdp": "v=0"})
+    def test_structured_json_signalling_contract_offer(self):
+        signal = agent.parse_call_signal(json.dumps({"type": "offer", "call_id": "0123456789abcdef", "sdp": "v=0"}))
+        self.assertEqual(signal, {"type": "offer", "call_id": "0123456789abcdef", "sdp": "v=0"})
 
-    def test_tagged_signalling(self):
-        signal = agent.parse_call_signal("", [["t", "call"], ["call_id", "c2"]])
-        self.assertEqual(signal["call_id"], "c2")
+    def test_contract_ice_and_hangup_shapes(self):
+        ice = agent.parse_call_signal(json.dumps({"type": "ice", "call_id": "0123456789abcdef", "candidate": {"candidate": "c", "sdpMid": "0", "sdpMLineIndex": 0}}))
+        self.assertEqual(ice["candidate"]["sdpMid"], "0")
+        hangup = agent.parse_call_signal(json.dumps({"type": "hangup", "call_id": "0123456789abcdef", "reason": "busy"}))
+        self.assertEqual(hangup, {"type": "hangup", "call_id": "0123456789abcdef", "reason": "busy"})
+
+    def test_bad_call_id_and_nested_sdp_rejected(self):
+        self.assertIsNone(agent.parse_call_signal(json.dumps({"type": "offer", "call_id": "short", "sdp": "v=0"})))
+        self.assertIsNone(agent.parse_call_signal(json.dumps({"type": "offer", "call_id": "0123456789abcdef", "sdp": {"nested": 1}})))
+
+    def test_tags_alone_are_not_signalling(self):
+        # Contract: sole p tag, no d-tag; tags carry no signalling meaning.
+        self.assertIsNone(agent.parse_call_signal("", [["t", "call"], ["call_id", "0123456789abcdef"]]))
 
     def test_handle_call_signal_reports_voice_inactive(self):
         orig = agent.is_agent_voice_active
         agent.is_agent_voice_active = lambda: False
         try:
-            reply = agent.handle_call_signal(pub(2), {"type": "voice-offer", "call_id": "c1", "sdp": ""})
+            reply = agent.handle_call_signal(pub(2), {"type": "offer", "call_id": "0123456789abcdef", "sdp": ""})
         finally:
             agent.is_agent_voice_active = orig
         self.assertIn("Call signalling received", reply)
-        self.assertIn("call_id=c1", reply)
+        self.assertIn("type=offer", reply)
+        self.assertIn("call_id=0123456789abcdef", reply)
         self.assertIn("not active", reply)
 
     def test_dm_filter_includes_configured_call_kinds(self):
+        # Deployment value: 1059 (gift-wrap call signalling) is always set.
+        self.assertIn(1059, agent.CALL_SIGNAL_KINDS)
         orig = agent.CALL_SIGNAL_KINDS
-        agent.CALL_SIGNAL_KINDS = frozenset({24133})
+        agent.CALL_SIGNAL_KINDS = frozenset({1059, 24133})
         try:
             kinds = agent.build_dm_filter(123)["kinds"]
         finally:
             agent.CALL_SIGNAL_KINDS = orig
         self.assertEqual(kinds[:2], [4, 1059])
+        self.assertEqual(len(kinds), len(set(kinds)))  # 1059 appears once
         self.assertIn(24133, kinds)
 
 class FakeWS:
@@ -197,7 +211,7 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_structured_signal_in_dm_skips_llm_and_chat_store(self):
         ws = FakeWS()
-        text = json.dumps({"type": "voice-offer", "call_id": "c9", "sdp": "v=0"})
+        text = json.dumps({"type": "offer", "call_id": "0123456789abcdef", "sdp": "v=0"})
         await agent.handle_event(ws, make_kind4(text))
         agent.call_llm.assert_not_awaited()
         self.assertEqual(len(ws.sent), 1)
@@ -206,16 +220,30 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
     async def test_separate_call_kind_routed_and_authenticated(self):
         agent.CALL_SIGNAL_KINDS = frozenset({24133})
         ws = FakeWS()
-        ev = minipae.sign_event(24133, json.dumps({"type": "call-offer", "call_id": "k1"}), [["p", pub(1)]], sec(5))
+        ev = minipae.sign_event(24133, json.dumps({"type": "offer", "call_id": "0123456789abcdef", "sdp": "v=0"}), [["p", pub(1)]], sec(5))
         await agent.handle_event(ws, ev)
         self.assertEqual(len(ws.sent), 1)
         agent.call_llm.assert_not_awaited()
 
         tampered = dict(ev)
-        tampered["content"] = json.dumps({"type": "call-offer", "call_id": "evil"})
+        tampered["content"] = json.dumps({"type": "offer", "call_id": "0123456789abcdef", "sdp": "evil"})
         ws2 = FakeWS()
         await agent.handle_event(ws2, tampered)
         self.assertEqual(len(ws2.sent), 0)
+
+    async def test_giftwrap_offer_is_signalling_but_giftwrap_chat_is_chat(self):
+        # Contract path: outer 1059 -> authenticated decrypt -> inner JSON offer.
+        offer = json.dumps({"type": "offer", "call_id": "fedcba9876543210", "sdp": "v=0"})
+        ws = FakeWS()
+        await agent.handle_event(ws, make_giftwrap(3, 3, text=offer))
+        agent.call_llm.assert_not_awaited()
+        self.assertEqual(len(ws.sent), 1)
+        self.assertEqual(dict(agent.conversations), {})
+        # Same outer kind with plain inner text stays ordinary DM chat.
+        ws2 = FakeWS()
+        await agent.handle_event(ws2, make_giftwrap(3, 3, text="hello there"))
+        agent.call_llm.assert_awaited_once()
+        self.assertEqual(len(ws2.sent), 1)
 
     async def test_tampered_dm_gets_no_reply(self):
         ws = FakeWS()

@@ -34,14 +34,22 @@ BASE_SYSTEM_PROMPT = (
 )
 CARD_PATH       = os.environ.get("HELIX_CARD", "")
 AGENT_VOICE_SERVICE = "agent-voice.service"
-# Call signalling is a separate, structured path from DM chat. Its wire
-# kinds come from HELIX_CALL_SIGNAL_KINDS (comma-separated) so this repo
-# does not guess the agent-voice/agent-phone interface; Bino routes that.
-CALL_SIGNAL_KINDS = frozenset(
+# Call signalling (agent-voice contract, via Bino): ALL signalling rides
+# in outer kind-1059 gift-wrap, sole tag p = recipient, no d-tag; the
+# decrypted inner JSON is {type, call_id, ...}. So 1059 is always a
+# call-signalling kind here, classified by inner JSON after authenticated
+# gift-wrap decrypt — never by outer kind alone (1059 DM chat stays chat).
+# HELIX_CALL_SIGNAL_KINDS may add separate dedicated kinds on top.
+CALL_SIGNAL_KINDS = frozenset({1059} | {
     int(part) for part in os.environ.get("HELIX_CALL_SIGNAL_KINDS", "").split(",")
     if part.strip().isdigit()
-)
-CALL_SIGNAL_TYPES = frozenset({"voice-offer", "call-offer", "voice-call", "call-signal"})
+})
+# Contract types first; legacy aliases kept for already-deployed DM clients.
+CALL_SIGNAL_TYPES = frozenset({
+    "offer", "answer", "ice", "hangup",
+    "voice-offer", "call-offer", "voice-call", "call-signal",
+})
+_CALL_ID_RE = re.compile(r"\A[0-9a-fA-F]{16}\Z")  # contract: 16 hex, matched exactly
 MAX_HISTORY     = 20
 CONTEXT_TURNS   = 6
 
@@ -354,47 +362,52 @@ def build_reply_event(recipient_pubkey_hex: str, plaintext: str) -> dict:
 
 
 def parse_call_signal(text: str, tags: list | None = None) -> dict | None:
-    """Structured call signalling only — never keyword matching on chat text.
+    """Structured call signalling only — never keyword or tag matching.
 
-    Accepts a JSON object with a recognised ``type`` (inside an
-    authenticated DM, or as the content of a call-signalling kind), or
-    explicit ``t``/``type`` tags. Plain chat mentioning a voice call
-    returns None and stays a normal DM."""
-    tag_values = {}
-    for tag in tags or []:
-        if isinstance(tag, list) and len(tag) > 1 and tag[0] in {"t", "type", "call_id", "call-id"}:
-            tag_values[tag[0]] = tag[1]
-    tagged_type = tag_values.get("type") or tag_values.get("t")
-    if tagged_type in CALL_SIGNAL_TYPES or tagged_type == "call":
-        return {"type": "voice-offer" if tagged_type == "call" else tagged_type,
-                "call_id": tag_values.get("call_id") or tag_values.get("call-id", ""),
-                "sdp": ""}
+    Agent-voice contract: signalling is the decrypted inner JSON of a
+    gift-wrap, {type, call_id, ...} with type in offer/answer/ice/hangup,
+    sdp a flat string, ice carrying a candidate object, call_id exactly
+    16 hex chars. Tags carry no signalling meaning (sole p tag, no
+    d-tag), so ``tags`` is accepted only for call-site symmetry and
+    ignored. Plain chat mentioning a voice call returns None."""
     try:
         data = json.loads(text)
     except (TypeError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("type") not in CALL_SIGNAL_TYPES:
         return None
-    return {"type": data["type"],
-            "call_id": str(data.get("call_id") or data.get("call-id") or ""),
-            "sdp": str(data.get("sdp") or "")}
+    call_id = data.get("call_id")
+    if not isinstance(call_id, str) or not _CALL_ID_RE.match(call_id):
+        return None
+    signal = {"type": data["type"], "call_id": call_id}
+    if "sdp" in data:
+        if not isinstance(data["sdp"], str):  # flat string, not nested
+            return None
+        signal["sdp"] = data["sdp"]
+    if "candidate" in data:
+        if not isinstance(data["candidate"], dict):
+            return None
+        signal["candidate"] = data["candidate"]
+    if "reason" in data:
+        signal["reason"] = str(data["reason"])
+    return signal
 
 
 def handle_call_signal(sender_pubkey: str, signal: dict) -> str:
     """Reply text for separate call signalling; never stored as chat."""
     av = is_agent_voice_active()
     call_id = signal.get("call_id") or ""
-    suffix = f" (call_id={call_id})" if call_id else ""
+    suffix = f" type={signal.get('type', '')} call_id={call_id}" if call_id else ""
     if av:
-        return (f"[Call signalling received{ suffix }] agent-voice is active on this node "
+        return (f"[Call signalling received{suffix}] agent-voice is active on this node "
                 "— voice call handling is available. Proceed with your preferred protocol.")
-    return (f"[Call signalling received{ suffix }] agent-voice is not active on this node. "
+    return (f"[Call signalling received{suffix}] agent-voice is not active on this node. "
             "Text chat is available. How can I help?")
 
 
 def build_dm_filter(since: int) -> dict:
     return {
-        "kinds": [4, 1059, *sorted(CALL_SIGNAL_KINDS)],
+        "kinds": sorted({4, 1059} | set(CALL_SIGNAL_KINDS)),
         "#p": [PUB_HEX],
         "limit": 50,
         "since": since,
@@ -407,9 +420,12 @@ async def handle_event(ws, event: dict):
     sender  = event.get("pubkey")
     eid     = (event.get("id") or "?")[:12]
 
-    # Separate call signalling: configured kinds are verified and parsed
-    # as signalling, never decrypted as chat or stored as a chat turn.
-    if kind in CALL_SIGNAL_KINDS:
+    # Separate call signalling kinds (other than DM kinds 4/1059) are
+    # verified and parsed as signalling, never stored as a chat turn.
+    # Kind 1059 signalling goes through authenticated gift-wrap decrypt
+    # below and is classified by its inner JSON — outer kind alone must
+    # never divert gift-wrap chat DMs into the signalling path.
+    if kind in CALL_SIGNAL_KINDS and kind not in (4, 1059):
         if not verify_event_signature(event):
             log.warning("Call-signal signature check failed id=%s — skipping", eid)
             return
