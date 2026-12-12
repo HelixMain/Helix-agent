@@ -1,0 +1,229 @@
+"""Minimal smoke tests for helix-agent.
+
+Run with the runtime venv that provides httpx/websockets/minipae:
+    python -m unittest discover -s tests -v
+The compile/source checks also pass on a bare python3.
+"""
+import json, os, pathlib, sys, tempfile, unittest
+from unittest.mock import AsyncMock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+try:
+    import minipae
+except ImportError:
+    minipae = None
+
+agent = None
+_agent_import_error = None
+if minipae is not None:
+    _sec1 = (1).to_bytes(32, "big")
+    os.environ.setdefault("HELIX_NSEC_HEX", _sec1.hex())
+    os.environ.setdefault("HELIX_PUBKEY_HEX", minipae.pubkey_from_secret(1).hex())
+    _tmpdir = tempfile.mkdtemp(prefix="helix-agent-test-")
+    os.environ.setdefault("HELIX_LOG_PATH", str(pathlib.Path(_tmpdir) / "helix-agent.log"))
+    os.environ.setdefault("HELIX_CARD", "")
+    try:
+        import agent as _agent
+        agent = _agent
+    except Exception as exc:
+        _agent_import_error = exc
+
+def sec(n):
+    return n.to_bytes(32, "big")
+
+def pub(n):
+    return minipae.pubkey_from_secret(n).hex()
+
+requires_agent = unittest.skipUnless(agent is not None, "agent/minipae unavailable: %s" % (_agent_import_error,))
+
+class CompileSmokeTests(unittest.TestCase):
+    def test_agent_compiles_and_has_no_keyword_voice_path(self):
+        source = (REPO_ROOT / "agent.py").read_text()
+        compile(source, "agent.py", "exec")
+        self.assertNotIn("is_voice_offer", source)
+        self.assertIn("def verify_event_signature", source)
+        self.assertIn("def parse_call_signal", source)
+        self.assertIn("def build_dm_filter", source)
+
+@requires_agent
+class BusinessCardTests(unittest.TestCase):
+    def test_no_card_falls_back_to_base_prompt(self):
+        self.assertEqual(agent.compile_system_prompt(None), agent.BASE_SYSTEM_PROMPT)
+        self.assertIsNone(agent.load_business_card(""))
+
+    def test_json_card_and_prompt_grounding(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "card.json"
+            path.write_text(json.dumps({
+                "format": "business-card/0.1",
+                "identity": {"name": "JsonCo", "elevator_pitch": "JSON widgets"},
+            }))
+            card = agent.load_business_card(str(path))
+            prompt = agent.compile_system_prompt(card)
+            self.assertIn("Business: JsonCo", prompt)
+            self.assertIn("About: JSON widgets", prompt)
+
+    def test_markdown_card_anchors_and_voice(self):
+        dont = "Don" + "'" + "t"
+        lines = [
+            "---",
+            "format: business-card/0.2",
+            "name: Acme",
+            "---",
+            "# Acme",
+            '<!-- machine:identity_value@0.2 {"key": "name", "text": "Acme"} -->',
+            '<!-- machine:identity_value@0.2 {"key": "elevator_pitch", "text": "Widgets"} -->',
+            '<!-- machine:offering@0.2 {"name": "Widget"} -->',
+            "## Voice",
+            "- **Tone**: Warm, Short",
+            "- **%s**: hype" % dont,
+            "",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "CARD.md"
+            path.write_text("\n".join(lines))
+            card = agent.load_business_card(str(path))
+            self.assertEqual(card["identity"], {"name": "Acme", "elevator_pitch": "Widgets"})
+            self.assertEqual(card["offerings"], [{"name": "Widget"}])
+            self.assertEqual(card["voice"]["tone"], ["Warm", "Short"])
+            self.assertEqual(card["voice"]["donts"], "hype")
+            prompt = agent.compile_system_prompt(card)
+            self.assertIn("Business: Acme", prompt)
+            self.assertIn("Avoid:", prompt)
+
+def make_kind4(text, sender_n=2):
+    enc = minipae.nip44_encrypt(text, minipae.conversation_key(sec(sender_n), bytes.fromhex(pub(1))))
+    return minipae.sign_event(4, enc, [["p", pub(1)]], sec(sender_n))
+
+def make_giftwrap(sender_n, rumour_pub_n, text="wrapped hi", eph_n=9):
+    rumour = {"kind": 14, "pubkey": pub(rumour_pub_n), "created_at": 1700000000,
+              "tags": [["p", pub(1)]], "content": text}
+    seal_content = minipae.nip44_encrypt(json.dumps(rumour), minipae.conversation_key(sec(sender_n), bytes.fromhex(pub(1))))
+    seal = minipae.sign_event(13, seal_content, [["p", pub(1)]], sec(sender_n))
+    wrap_content = minipae.nip44_encrypt(json.dumps(seal), minipae.conversation_key(sec(eph_n), bytes.fromhex(pub(1))))
+    return minipae.sign_event(1059, wrap_content, [["p", pub(1)]], sec(eph_n))
+
+@requires_agent
+class AuthenticatedDmTests(unittest.TestCase):
+    def test_kind4_signature_verifies_and_decrypts(self):
+        ev = make_kind4("hello")
+        self.assertTrue(agent.verify_event_signature(ev))
+        self.assertEqual(agent.decrypt_dm(ev), (pub(2), "hello"))
+
+    def test_tampered_kind4_fails_closed(self):
+        ev = make_kind4("hello")
+        ev["content"] = "tampered"
+        self.assertFalse(agent.verify_event_signature(ev))
+        self.assertEqual(agent.decrypt_dm(ev), (pub(2), None))
+
+    def test_missing_signature_fails(self):
+        ev = make_kind4("hello")
+        del ev["sig"]
+        self.assertFalse(agent.verify_event_signature(ev))
+
+    def test_giftwrap_matching_seal_and_rumour_sender(self):
+        ev = make_giftwrap(3, 3)
+        self.assertEqual(agent.decrypt_dm(ev), (pub(3), "wrapped hi"))
+
+    def test_giftwrap_rumour_sender_mismatch_rejected(self):
+        ev = make_giftwrap(3, 4)
+        sender, plaintext = agent.decrypt_dm(ev)
+        self.assertIsNone(plaintext)
+
+@requires_agent
+class CallSignallingTests(unittest.TestCase):
+    def test_plain_chat_mentioning_voice_is_not_signalling(self):
+        self.assertIsNone(agent.parse_call_signal("please call me for a voice call"))
+        self.assertIsNone(agent.parse_call_signal("webrtc voip offer sdp"))
+
+    def test_structured_json_signalling(self):
+        signal = agent.parse_call_signal(json.dumps({"type": "voice-offer", "call_id": "c1", "sdp": "v=0"}))
+        self.assertEqual(signal, {"type": "voice-offer", "call_id": "c1", "sdp": "v=0"})
+
+    def test_tagged_signalling(self):
+        signal = agent.parse_call_signal("", [["t", "call"], ["call_id", "c2"]])
+        self.assertEqual(signal["call_id"], "c2")
+
+    def test_handle_call_signal_reports_voice_inactive(self):
+        orig = agent.is_agent_voice_active
+        agent.is_agent_voice_active = lambda: False
+        try:
+            reply = agent.handle_call_signal(pub(2), {"type": "voice-offer", "call_id": "c1", "sdp": ""})
+        finally:
+            agent.is_agent_voice_active = orig
+        self.assertIn("Call signalling received", reply)
+        self.assertIn("call_id=c1", reply)
+        self.assertIn("not active", reply)
+
+    def test_dm_filter_includes_configured_call_kinds(self):
+        orig = agent.CALL_SIGNAL_KINDS
+        agent.CALL_SIGNAL_KINDS = frozenset({24133})
+        try:
+            kinds = agent.build_dm_filter(123)["kinds"]
+        finally:
+            agent.CALL_SIGNAL_KINDS = orig
+        self.assertEqual(kinds[:2], [4, 1059])
+        self.assertIn(24133, kinds)
+
+class FakeWS:
+    def __init__(self):
+        self.sent = []
+    async def send(self, message):
+        self.sent.append(message)
+
+@requires_agent
+class HandleEventTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._orig_llm = agent.call_llm
+        self._orig_voice = agent.is_agent_voice_active
+        self._orig_kinds = agent.CALL_SIGNAL_KINDS
+        agent.call_llm = AsyncMock(return_value="llm reply")
+        agent.is_agent_voice_active = lambda: False
+        agent.conversations.clear()
+
+    def tearDown(self):
+        agent.call_llm = self._orig_llm
+        agent.is_agent_voice_active = self._orig_voice
+        agent.CALL_SIGNAL_KINDS = self._orig_kinds
+        agent.conversations.clear()
+
+    async def test_voice_mention_in_chat_goes_to_llm(self):
+        ws = FakeWS()
+        await agent.handle_event(ws, make_kind4("please call me for a voice call"))
+        agent.call_llm.assert_awaited_once()
+        self.assertEqual(len(ws.sent), 1)
+        self.assertIn(pub(2), agent.conversations)
+
+    async def test_structured_signal_in_dm_skips_llm_and_chat_store(self):
+        ws = FakeWS()
+        text = json.dumps({"type": "voice-offer", "call_id": "c9", "sdp": "v=0"})
+        await agent.handle_event(ws, make_kind4(text))
+        agent.call_llm.assert_not_awaited()
+        self.assertEqual(len(ws.sent), 1)
+        self.assertEqual(dict(agent.conversations), {})
+
+    async def test_separate_call_kind_routed_and_authenticated(self):
+        agent.CALL_SIGNAL_KINDS = frozenset({24133})
+        ws = FakeWS()
+        ev = minipae.sign_event(24133, json.dumps({"type": "call-offer", "call_id": "k1"}), [["p", pub(1)]], sec(5))
+        await agent.handle_event(ws, ev)
+        self.assertEqual(len(ws.sent), 1)
+        agent.call_llm.assert_not_awaited()
+
+        tampered = dict(ev)
+        tampered["content"] = json.dumps({"type": "call-offer", "call_id": "evil"})
+        ws2 = FakeWS()
+        await agent.handle_event(ws2, tampered)
+        self.assertEqual(len(ws2.sent), 0)
+
+    async def test_tampered_dm_gets_no_reply(self):
+        ws = FakeWS()
+        ev = make_kind4("hello")
+        ev["content"] = "tampered"
+        await agent.handle_event(ws, ev)
+        self.assertEqual(len(ws.sent), 0)
+        agent.call_llm.assert_not_awaited()
+
+if __name__ == "__main__":
+    unittest.main()

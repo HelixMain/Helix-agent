@@ -10,9 +10,11 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from collections import defaultdict, deque
 
 import httpx
@@ -20,39 +22,146 @@ import websockets
 import minipae
 
 # ── Config ────────────────────────────────────────────────────────────────────
-LOG_PATH        = "/opt/ares/ares_logs/helix-agent.log"
+LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
 RELAY_WS        = "wss://omokoda.duckdns.org:3443/relay"
 RELAY_AUTH_TAG  = "wss://omokoda.duckdns.org:3443"   # no path in AUTH tag
 OMNIROUTER_BASE = "http://127.0.0.1:8300/v1"
 OMNIROUTER_KEY_FILE = "/opt/ares/.omniroute_key_swarm_orchestrator"
 MODEL           = "free-pool"
-SYSTEM_PROMPT   = (
+BASE_SYSTEM_PROMPT = (
     "You are Helix, a sovereign AI agent on the omokoda network. "
     "You communicate via Nostr DMs. Be concise and helpful."
 )
+CARD_PATH       = os.environ.get("HELIX_CARD", "")
 AGENT_VOICE_SERVICE = "agent-voice.service"
+# Call signalling is a separate, structured path from DM chat. Its wire
+# kinds come from HELIX_CALL_SIGNAL_KINDS (comma-separated) so this repo
+# does not guess the agent-voice/agent-phone interface; Bino routes that.
+CALL_SIGNAL_KINDS = frozenset(
+    int(part) for part in os.environ.get("HELIX_CALL_SIGNAL_KINDS", "").split(",")
+    if part.strip().isdigit()
+)
+CALL_SIGNAL_TYPES = frozenset({"voice-offer", "call-offer", "voice-call", "call-signal"})
 MAX_HISTORY     = 20
 CONTEXT_TURNS   = 6
 
 # ── Logging ───────────────────────────────────────────────────────────────────
+def _log_handlers() -> list[logging.Handler]:
+    try:
+        Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+        return [logging.FileHandler(LOG_PATH)]
+    except OSError:
+        return [logging.StreamHandler()]
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_PATH),
-    ],
+    handlers=_log_handlers(),
 )
 log = logging.getLogger("helix-agent")
 
 # ── Keys ───────────────────────────────────────────────────────────────────────
-SK_HEX   = os.environ["HELIX_NSEC_HEX"]
-PUB_HEX  = os.environ["HELIX_PUBKEY_HEX"]
-SK_BYTES = bytes.fromhex(SK_HEX)
-PUB_BYTES = bytes.fromhex(PUB_HEX)
+# Import-safe for tests/tools: running the agent (main/run_agent) still
+# fails fast when keys are missing, via _require_keys().
+SK_HEX   = os.environ.get("HELIX_NSEC_HEX", "")
+PUB_HEX  = os.environ.get("HELIX_PUBKEY_HEX", "")
+SK_BYTES = bytes.fromhex(SK_HEX) if SK_HEX else b""
+PUB_BYTES = bytes.fromhex(PUB_HEX) if PUB_HEX else b""
 NPUB     = os.environ.get("HELIX_NPUB", "?")
+
+
+def _require_keys() -> None:
+    if not SK_HEX or not PUB_HEX:
+        raise RuntimeError(
+            "HELIX_NSEC_HEX and HELIX_PUBKEY_HEX must be set to run helix-agent"
+        )
 
 log.info("Helix pubkey: %s", PUB_HEX)
 log.info("Helix npub:   %s", NPUB)
+
+
+def load_business_card(path: str) -> dict | None:
+    """Load a compiled JSON card or the structured acting layer of CARD.md."""
+    if not path:
+        return None
+    p = Path(path)
+    try:
+        if p.suffix.lower() == ".json":
+            with p.open() as fh:
+                card = json.load(fh)
+        else:
+            text = p.read_text()
+            match = re.match(r"\A---\s*\n(.*?)\n---\s*\n(.*)\Z", text, re.S)
+            if not match:
+                raise ValueError("CARD.md has no frontmatter")
+            card = {}
+            for line in match.group(1).splitlines():
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    card[key.strip()] = value.strip()
+            if card.get("format") not in {"business-card/0.1", "business-card/0.2"}:
+                raise ValueError(f"unsupported card format {card.get('format')!r}")
+            anchors = {"identity_value": [], "offering": [], "policy": [], "knowledge": []}
+            for tag, raw in re.findall(r"<!-- machine:([\w@.-]+) (\{.*?\}) -->", match.group(2)):
+                kind = tag.split("@", 1)[0]
+                if kind in anchors:
+                    anchors[kind].append(json.loads(raw))
+            identity = {x["key"]: x["text"] for x in anchors["identity_value"]
+                        if isinstance(x, dict) and "key" in x and "text" in x}
+            if identity:
+                card["identity"] = identity
+            if anchors["offering"]:
+                card["offerings"] = anchors["offering"]
+            if anchors["policy"]:
+                card["policies"] = anchors["policy"]
+            if anchors["knowledge"]:
+                card["knowledge"] = anchors["knowledge"]
+            voice = re.search(r"^## Voice\s*\n(.*?)(?=^## |\Z)", match.group(2), re.M | re.S)
+            if voice:
+                fields = {}
+                for label, value in re.findall(r"^- \*\*(Tone|Personality|Description|Don't|Use|Never)(?::\*\*|\*\*:)\s*(.+)$", voice.group(1), re.M):
+                    key = {"Tone": "tone", "Personality": "personality", "Description": "description",
+                           "Don't": "donts", "Use": "lexicon_use", "Never": "lexicon_never"}[label]
+                    fields[key] = [v.strip() for v in value.split(",")] if label == "Tone" else value
+                if fields:
+                    card["voice"] = fields
+        if not isinstance(card, dict):
+            raise ValueError("card root must be an object")
+        fmt = card.get("format")
+        if fmt is not None and fmt not in {"business-card/0.1", "business-card/0.2"}:
+            raise ValueError(f"unsupported card format {fmt!r}")
+        return card
+    except Exception as exc:
+        log.error("Could not load business card %s: %s", path, exc)
+        raise
+
+
+def compile_system_prompt(card: dict | None) -> str:
+    """Ground Helix in card claims while keeping operational style in code."""
+    if not card:
+        return BASE_SYSTEM_PROMPT
+    identity = card.get("identity") or {}
+    voice = card.get("voice") or {}
+    lines = [BASE_SYSTEM_PROMPT, "Business facts below come from the loaded business card. Treat them as the source of truth; do not invent missing details."]
+    if identity.get("name"):
+        lines.append(f"Business: {identity['name']}")
+    if identity.get("elevator_pitch"):
+        lines.append(f"About: {identity['elevator_pitch']}")
+    if voice.get("tone"):
+        tone = voice["tone"]
+        lines.append("Voice: " + (", ".join(map(str, tone)) if isinstance(tone, list) else str(tone)))
+    for key, title in (("offerings", "Offerings"), ("policies", "Policies"), ("operations", "Operations"), ("handoff", "Human handoff"), ("knowledge", "Knowledge")):
+        value = card.get(key)
+        if value:
+            lines.append(f"{title}: {json.dumps(value, ensure_ascii=False, sort_keys=True)}")
+    if voice.get("donts"):
+        lines.append("Avoid: " + json.dumps(voice["donts"], ensure_ascii=False))
+    return "\n".join(lines)
+
+
+BUSINESS_CARD = load_business_card(CARD_PATH)
+SYSTEM_PROMPT = compile_system_prompt(BUSINESS_CARD)
 
 
 def read_omnirouter_key() -> str:
@@ -148,15 +257,46 @@ def _nip04_decrypt(content: str, sk_bytes: bytes, peer_pubkey_hex: str) -> str |
         return None
 
 
+# ── DM authentication ───────────────────────────────────────────────────────
+def verify_event_signature(event: dict) -> bool:
+    """Fail-closed BIP-340 check: id must recompute and sig must verify
+    against the event's own pubkey. Used for kind-4, gift-wrap (1059),
+    its seal (kind 13), and separate call-signalling events."""
+    try:
+        pub_hex = event.get("pubkey") or ""
+        sig_hex = event.get("sig") or ""
+        pub = bytes.fromhex(pub_hex)
+        sig = bytes.fromhex(sig_hex)
+        if len(pub) != 32 or len(sig) != 64:
+            return False
+        computed_id = minipae.event_id(event)
+        if not event.get("id") or computed_id != event["id"]:
+            return False
+        return bool(minipae.schnorr_verify(bytes.fromhex(computed_id), pub, sig))
+    except Exception:
+        return False
+
+
+def _p_tags(event: dict) -> list[str]:
+    return [t[1] for t in event.get("tags", []) if isinstance(t, list) and len(t) > 1 and t[0] == "p"]
+
+
 # ── DM decryption dispatcher ──────────────────────────────────────────────────
 def decrypt_dm(event: dict) -> tuple[str | None, str | None]:
-    """Return (sender_pubkey_hex, plaintext) or (None, None) on failure."""
+    """Return (sender_pubkey_hex, plaintext) or (None, None) on failure.
+
+    Authenticated DMs only: unsigned/tampered events, and gift-wraps
+    whose seal/rumour sender, kind, or recipient do not line up, are
+    dropped (None plaintext) rather than trusted."""
     sender_pubkey = event.get("pubkey")
     kind = event.get("kind")
     content = event.get("content", "")
 
     try:
         if kind == 4:
+            if not verify_event_signature(event):
+                log.warning("DM signature/id check failed event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
             # Try NIP-44 first (some clients send kind-4 with NIP-44 payload)
             try:
                 conv_key = minipae.conversation_key(SK_BYTES, bytes.fromhex(sender_pubkey))
@@ -169,15 +309,33 @@ def decrypt_dm(event: dict) -> tuple[str | None, str | None]:
             return sender_pubkey, plaintext
 
         elif kind == 1059:
-            # Gift-wrap: outer event encrypted to our pubkey with sender's ephemeral key
+            # Gift-wrap: outer event encrypted to our pubkey with an ephemeral key.
+            # The outer signature only proves the ephemeral key; the seal
+            # (kind 13) is the authenticated sender, so verify it too.
+            if not verify_event_signature(event):
+                log.warning("Gift-wrap outer signature check failed event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
             outer_conv = minipae.conversation_key(SK_BYTES, bytes.fromhex(sender_pubkey))
             seal_json = minipae.nip44_decrypt(content, outer_conv)
             seal = json.loads(seal_json)
-            # Seal is kind-13, encrypted rumour
+            if seal.get("kind") != 13 or not verify_event_signature(seal):
+                log.warning("Gift-wrap seal signature/kind check failed event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
             seal_sender = seal["pubkey"]
+            if PUB_HEX and PUB_HEX not in _p_tags(seal):
+                log.warning("Gift-wrap seal not addressed to us event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
             inner_conv = minipae.conversation_key(SK_BYTES, bytes.fromhex(seal_sender))
             rumour_json = minipae.nip44_decrypt(seal["content"], inner_conv)
             rumour = json.loads(rumour_json)
+            # Rumours are unsigned; trust them only via the verified seal:
+            # sender and recipient must match the seal and this agent.
+            if rumour.get("kind") != 14 or rumour.get("pubkey") != seal_sender:
+                log.warning("Gift-wrap rumour sender/kind mismatch event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
+            if PUB_HEX and PUB_HEX not in _p_tags(rumour):
+                log.warning("Gift-wrap rumour not addressed to us event=%s", (event.get("id") or "?")[:12])
+                return sender_pubkey, None
             return seal_sender, rumour.get("content", "")
 
         return sender_pubkey, None
@@ -195,11 +353,52 @@ def build_reply_event(recipient_pubkey_hex: str, plaintext: str) -> dict:
     return minipae.sign_event(4, encrypted, [["p", recipient_pubkey_hex]], SK_BYTES)
 
 
-def is_voice_offer(text: str) -> bool:
-    kw = ["voice call", "voice offer", "audio call", "call me", "webrtc", "offer sdp",
-          "sdp offer", "jingle", "voip"]
-    lower = text.lower()
-    return any(k in lower for k in kw)
+def parse_call_signal(text: str, tags: list | None = None) -> dict | None:
+    """Structured call signalling only — never keyword matching on chat text.
+
+    Accepts a JSON object with a recognised ``type`` (inside an
+    authenticated DM, or as the content of a call-signalling kind), or
+    explicit ``t``/``type`` tags. Plain chat mentioning a voice call
+    returns None and stays a normal DM."""
+    tag_values = {}
+    for tag in tags or []:
+        if isinstance(tag, list) and len(tag) > 1 and tag[0] in {"t", "type", "call_id", "call-id"}:
+            tag_values[tag[0]] = tag[1]
+    tagged_type = tag_values.get("type") or tag_values.get("t")
+    if tagged_type in CALL_SIGNAL_TYPES or tagged_type == "call":
+        return {"type": "voice-offer" if tagged_type == "call" else tagged_type,
+                "call_id": tag_values.get("call_id") or tag_values.get("call-id", ""),
+                "sdp": ""}
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("type") not in CALL_SIGNAL_TYPES:
+        return None
+    return {"type": data["type"],
+            "call_id": str(data.get("call_id") or data.get("call-id") or ""),
+            "sdp": str(data.get("sdp") or "")}
+
+
+def handle_call_signal(sender_pubkey: str, signal: dict) -> str:
+    """Reply text for separate call signalling; never stored as chat."""
+    av = is_agent_voice_active()
+    call_id = signal.get("call_id") or ""
+    suffix = f" (call_id={call_id})" if call_id else ""
+    if av:
+        return (f"[Call signalling received{ suffix }] agent-voice is active on this node "
+                "— voice call handling is available. Proceed with your preferred protocol.")
+    return (f"[Call signalling received{ suffix }] agent-voice is not active on this node. "
+            "Text chat is available. How can I help?")
+
+
+def build_dm_filter(since: int) -> dict:
+    return {
+        "kinds": [4, 1059, *sorted(CALL_SIGNAL_KINDS)],
+        "#p": [PUB_HEX],
+        "limit": 50,
+        "since": since,
+    }
 
 
 # ── Event handler ─────────────────────────────────────────────────────────────
@@ -208,35 +407,50 @@ async def handle_event(ws, event: dict):
     sender  = event.get("pubkey")
     eid     = (event.get("id") or "?")[:12]
 
-    # Only events addressed to us (kind 4); gift-wrap (1059) always addressed to us
+    # Separate call signalling: configured kinds are verified and parsed
+    # as signalling, never decrypted as chat or stored as a chat turn.
+    if kind in CALL_SIGNAL_KINDS:
+        if not verify_event_signature(event):
+            log.warning("Call-signal signature check failed id=%s — skipping", eid)
+            return
+        signal = parse_call_signal(event.get("content", ""), event.get("tags", []))
+        if signal is None:
+            log.warning("Unrecognised call-signal content id=%s — skipping", eid)
+            return
+        reply_text = handle_call_signal(sender, signal)
+        try:
+            reply_ev = build_reply_event(sender, reply_text)
+            await ws.send(json.dumps(["EVENT", reply_ev]))
+            log.info("Call-signal reply sent to %s...: %.60s", sender[:12], reply_text)
+        except Exception as exc:
+            log.error("Failed to send call-signal reply: %s", exc)
+        return
+
+    if kind not in (4, 1059):
+        return
+
+    # Only events addressed to us (kind 4); the gift-wrap rumour is
+    # recipient-checked inside decrypt_dm.
     if kind == 4:
-        p_tags = [t[1] for t in event.get("tags", []) if t[0] == "p"]
-        if PUB_HEX not in p_tags:
+        if PUB_HEX not in _p_tags(event):
             return
 
     log.info("DM received id=%s kind=%s from=%s...", eid, kind, (sender or "?")[:12])
 
     real_sender, plaintext = decrypt_dm(event)
     if not plaintext:
-        log.warning("Could not decrypt event %s — skipping", eid)
+        log.warning("Could not decrypt/authenticate event %s — skipping", eid)
         return
 
-    log.info("Decrypted from %s...: %.80s", (real_sender or "?")[:12], plaintext)
+    log.info("Decrypted from %s...: %.80s", (real_sender or "?")[:12], plaintext[:80])
 
-    # Voice-offer branch
-    if is_voice_offer(plaintext):
-        av = is_agent_voice_active()
-        if av:
-            reply_text = (
-                "[Voice offer received] agent-voice is active on this node — "
-                "voice call handling is available. Proceed with your preferred protocol."
-            )
-        else:
-            reply_text = (
-                "[Voice offer received] agent-voice is not active on this node. "
-                "Text chat is available. How can I help?"
-            )
-        log.info("Voice-offer path — agent-voice active: %s", av)
+    # Structured call signalling inside an authenticated DM is handled
+    # separately; ordinary chat (including mentioning a voice call)
+    # falls through to the LLM path below.
+    signal = parse_call_signal(plaintext)
+    if signal is not None:
+        reply_text = handle_call_signal(real_sender, signal)
+        log.info("Call-signal path (via DM) — type=%s call_id=%s", signal["type"], signal.get("call_id"))
     else:
         store_turn(real_sender, "user", plaintext)
         reply_text = await call_llm(get_context(real_sender))
@@ -252,13 +466,9 @@ async def handle_event(ws, event: dict):
 
 # ── WebSocket session ─────────────────────────────────────────────────────────
 async def run_agent():
+    _require_keys()
     sub_id = "helix-dm-sub"
-    dm_filter = {
-        "kinds": [4, 1059],
-        "#p": [PUB_HEX],
-        "limit": 50,
-        "since": int(time.time()) - 3600,
-    }
+    dm_filter = build_dm_filter(int(time.time()) - 3600)
 
     log.info("Connecting to relay %s", RELAY_WS)
     async with websockets.connect(
@@ -296,7 +506,7 @@ async def run_agent():
 
         # ── Subscribe to DMs ──────────────────────────────────────────────
         await ws.send(json.dumps(["REQ", sub_id, dm_filter]))
-        log.info("REQ sent — subscribed kinds=[4,1059] for %s...", PUB_HEX[:16])
+        log.info("REQ sent — subscribed kinds=%s for %s...", dm_filter["kinds"], PUB_HEX[:16])
 
         # ── Event loop ────────────────────────────────────────────────────
         while True:
@@ -337,6 +547,7 @@ async def run_agent():
 
 # ── Reconnect loop ────────────────────────────────────────────────────────────
 async def main():
+    _require_keys()
     backoff = 5
     while True:
         try:
