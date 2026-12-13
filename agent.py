@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 import httpx
 import websockets
@@ -52,6 +52,27 @@ CALL_SIGNAL_TYPES = frozenset({
 _CALL_ID_RE = re.compile(r"\A[0-9a-fA-F]{16}\Z")  # contract: 16 hex, matched exactly
 MAX_HISTORY     = 20
 CONTEXT_TURNS   = 6
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
+# Restart/replay hardening (audit P2-13/14, T11): bounded reconnects,
+# stop on repeated AUTH rejection, bounded in-process dedup + in-flight
+# dispatch, event time windows, and no DM bodies in logs (below).
+MAX_RECONNECT_ATTEMPTS   = _env_int("HELIX_MAX_RECONNECTS", 10)
+AUTH_REJECT_LIMIT        = _env_int("HELIX_AUTH_REJECT_LIMIT", 3)
+RECONNECT_BACKOFF_INITIAL_SEC = _env_int("HELIX_RECONNECT_BACKOFF_SEC", 5)
+RECONNECT_BACKOFF_MAX_SEC     = _env_int("HELIX_RECONNECT_BACKOFF_MAX_SEC", 120)
+EVENT_MAX_AGE_SEC        = _env_int("HELIX_EVENT_MAX_AGE_SEC", 3600, minimum=0)
+EVENT_FUTURE_SKEW_SEC    = _env_int("HELIX_EVENT_FUTURE_SKEW_SEC", 300, minimum=0)
+DEDUP_MAX_EVENTS         = _env_int("HELIX_DEDUP_MAX_EVENTS", 1000)
+DEDUP_TTL_SEC            = _env_int("HELIX_DEDUP_TTL_SEC", 3600, minimum=0)
+MAX_INFLIGHT_EVENTS      = _env_int("HELIX_MAX_INFLIGHT_EVENTS", 8)
 # Conversation memory in minipae (Round 3). Published contract
 # (OMO d04ecb3, via Bino): ONE namespace for all channels,
 # mem/card/<card_id> — memory_namespace_for(card_id) — the same
@@ -99,6 +120,11 @@ def _require_keys() -> None:
         raise RuntimeError(
             "HELIX_NSEC_HEX and HELIX_PUBKEY_HEX must be set to run helix-agent"
         )
+
+class AuthRejectedError(RuntimeError):
+    """Relay rejected our NIP-42 AUTH. Reconnecting cannot fix bad keys;
+    reconnect_loop stops and alerts after AUTH_REJECT_LIMIT of these."""
+
 
 log.info("Helix pubkey: %s", PUB_HEX)
 log.info("Helix npub:   %s", NPUB)
@@ -550,11 +576,81 @@ def build_dm_filter(since: int) -> dict:
     }
 
 
+# ── Replay hardening: dedup, time window, bounded dispatch ───────────────────
+# In-process only (honest limit: dedup memory does not survive a process
+# restart; the time window + subscription-since overlap below bound the
+# replay window across restarts to EVENT_MAX_AGE_SEC).
+_seen_event_ids: OrderedDict[str, float] = OrderedDict()
+_last_event_created_at: int = 0
+
+
+def _is_duplicate_event(event_id: str) -> bool:
+    now = time.monotonic()
+    expired = [eid for eid, ts in _seen_event_ids.items() if now - ts > DEDUP_TTL_SEC]
+    for eid in expired:
+        del _seen_event_ids[eid]
+    if event_id in _seen_event_ids:
+        _seen_event_ids.move_to_end(event_id)
+        return True
+    _seen_event_ids[event_id] = now
+    while len(_seen_event_ids) > DEDUP_MAX_EVENTS:
+        _seen_event_ids.popitem(last=False)
+    return False
+
+
+def _is_stale_event(event: dict, now: float | None = None) -> bool:
+    created = event.get("created_at")
+    if not isinstance(created, (int, float)) or isinstance(created, bool):
+        return True  # signed events always carry created_at; fail closed
+    now = time.time() if now is None else now
+    return (now - created) > EVENT_MAX_AGE_SEC or created > now + EVENT_FUTURE_SKEW_SEC
+
+
+def _note_event_time(event: dict) -> None:
+    global _last_event_created_at
+    created = event.get("created_at")
+    if isinstance(created, (int, float)) and not isinstance(created, bool):
+        _last_event_created_at = max(_last_event_created_at, int(created))
+
+
+def _subscription_since(now: float | None = None) -> int:
+    now_i = int(time.time() if now is None else now)
+    floor = now_i - EVENT_MAX_AGE_SEC
+    if _last_event_created_at:
+        # Small overlap replays are deduped above; this avoids re-fetching
+        # the whole window on every in-process reconnect.
+        floor = max(floor, _last_event_created_at - 300)
+    return floor
+
+
+async def spawn_bounded_event(semaphore: asyncio.Semaphore, ws, event: dict):
+    """Acquire before spawning: at capacity the receive loop waits
+    (backpressure) instead of accumulating unbounded handler tasks."""
+    await semaphore.acquire()
+    try:
+        task = asyncio.create_task(handle_event(ws, event))
+    except Exception:
+        semaphore.release()
+        raise
+    task.add_done_callback(lambda _task: semaphore.release())
+    return task
+
+
 # ── Event handler ─────────────────────────────────────────────────────────────
 async def handle_event(ws, event: dict):
     kind    = event.get("kind")
     sender  = event.get("pubkey")
     eid     = (event.get("id") or "?")[:12]
+
+    # Replay hardening first: drop stale/future events and in-process
+    # duplicate deliveries (e.g. relay backlog replayed on reconnect).
+    if _is_stale_event(event):
+        log.warning("Stale/future event %s kind=%s — skipping", eid, kind)
+        return
+    if event.get("id") and _is_duplicate_event(event["id"]):
+        log.info("Duplicate event %s suppressed", eid)
+        return
+    _note_event_time(event)
 
     # Separate call signalling kinds (other than DM kinds 4/1059) are
     # verified and parsed as signalling, never stored as a chat turn.
@@ -573,7 +669,7 @@ async def handle_event(ws, event: dict):
         try:
             reply_ev = build_reply_event(sender, reply_text)
             await ws.send(json.dumps(["EVENT", reply_ev]))
-            log.info("Call-signal reply sent to %s...: %.60s", sender[:12], reply_text)
+            log.info("Call-signal reply sent to %s... (%d chars)", sender[:12], len(reply_text))
         except Exception as exc:
             log.error("Failed to send call-signal reply: %s", exc)
         return
@@ -594,7 +690,8 @@ async def handle_event(ws, event: dict):
         log.warning("Could not decrypt/authenticate event %s — skipping", eid)
         return
 
-    log.info("Decrypted from %s...: %.80s", (real_sender or "?")[:12], plaintext[:80])
+    # Never log DM bodies: sender prefix and length only.
+    log.info("Decrypted DM from %s... (%d chars)", (real_sender or "?")[:12], len(plaintext))
 
     # Structured call signalling inside an authenticated DM is handled
     # separately; ordinary chat (including mentioning a voice call)
@@ -611,7 +708,7 @@ async def handle_event(ws, event: dict):
     try:
         reply_ev = build_reply_event(real_sender, reply_text)
         await ws.send(json.dumps(["EVENT", reply_ev]))
-        log.info("Reply sent to %s...: %.60s", real_sender[:12], reply_text)
+        log.info("Reply sent to %s... (%d chars)", real_sender[:12], len(reply_text))
     except Exception as exc:
         log.error("Failed to send reply: %s", exc)
 
@@ -620,7 +717,8 @@ async def handle_event(ws, event: dict):
 async def run_agent():
     _require_keys()
     sub_id = "helix-dm-sub"
-    dm_filter = build_dm_filter(int(time.time()) - 3600)
+    dm_filter = build_dm_filter(_subscription_since())
+    inflight = asyncio.Semaphore(MAX_INFLIGHT_EVENTS)
 
     log.info("Connecting to relay %s", RELAY_WS)
     async with websockets.connect(
@@ -634,22 +732,21 @@ async def run_agent():
         try:
             first_raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
             first = json.loads(first_raw)
-            log.info("Relay first message: %.120s", first_raw)
+            log.info("Relay first message type=%s", first[0] if isinstance(first, list) and first else "?")
             if first[0] == "AUTH":
                 challenge = first[1]
-                log.info("NIP-42 AUTH challenge: %.40s", challenge)
+                log.info("NIP-42 AUTH challenge received")
                 auth_ev = minipae.build_auth_event(challenge, RELAY_AUTH_TAG, SK_BYTES)
                 await ws.send(json.dumps(["AUTH", auth_ev]))
                 log.info("AUTH response sent (kind 22242)")
                 # Wait for OK
                 ok_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
                 ok = json.loads(ok_raw)
-                log.info("AUTH result: %.120s", ok_raw)
                 if ok[0] == "OK":
                     if ok[2] is True:
                         log.info("NIP-42 AUTH accepted by relay")
                     else:
-                        log.warning("NIP-42 AUTH rejected: %s", ok)
+                        raise AuthRejectedError("relay rejected upfront NIP-42 AUTH")
             else:
                 log.info("No upfront AUTH — relay opened with: %s", first[0])
                 # Could be an early event; we'll process it after subscribing
@@ -658,7 +755,8 @@ async def run_agent():
 
         # ── Subscribe to DMs ──────────────────────────────────────────────
         await ws.send(json.dumps(["REQ", sub_id, dm_filter]))
-        log.info("REQ sent — subscribed kinds=%s for %s...", dm_filter["kinds"], PUB_HEX[:16])
+        log.info("REQ sent — subscribed kinds=%s since=%s for %s...", dm_filter["kinds"], dm_filter["since"], PUB_HEX[:16])
+        pending_auth = False
 
         # ── Event loop ────────────────────────────────────────────────────
         while True:
@@ -675,11 +773,11 @@ async def run_agent():
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
-                log.warning("Non-JSON from relay: %.80s", raw)
+                log.warning("Non-JSON from relay (%d bytes)", len(raw))
                 continue
 
             if msg[0] == "EVENT" and len(msg) >= 3 and msg[1] == sub_id:
-                asyncio.create_task(handle_event(ws, msg[2]))
+                await spawn_bounded_event(inflight, ws, msg[2])
             elif msg[0] == "EOSE":
                 log.info("EOSE — backlog done, listening for new DMs")
             elif msg[0] == "NOTICE":
@@ -687,28 +785,80 @@ async def run_agent():
             elif msg[0] == "AUTH":
                 # Mid-session challenge
                 challenge = msg[1]
-                log.info("Mid-session AUTH challenge: %.40s", challenge)
+                log.info("Mid-session AUTH challenge received")
                 auth_ev = minipae.build_auth_event(challenge, RELAY_AUTH_TAG, SK_BYTES)
                 await ws.send(json.dumps(["AUTH", auth_ev]))
+                pending_auth = True
             elif msg[0] == "CLOSED":
-                log.warning("Subscription CLOSED: %.200s", raw)
+                log.warning("Subscription CLOSED reason=%s", msg[1] if len(msg) > 1 else "?")
                 break
             elif msg[0] == "OK":
-                log.debug("OK: %.80s", raw)
+                accepted = len(msg) > 2 and msg[2] is True
+                if pending_auth:
+                    pending_auth = False
+                    if not accepted:
+                        raise AuthRejectedError("relay rejected mid-session NIP-42 AUTH")
+                    log.info("Mid-session AUTH accepted by relay")
+                else:
+                    log.debug("OK id=%s accepted=%s", str(msg[1])[:12] if len(msg) > 1 else "?", accepted)
 
 
-# ── Reconnect loop ────────────────────────────────────────────────────────────
+# ── Reconnect loop: bounded retry, stop/alert on AUTH rejection ─────────────
+async def reconnect_loop(run_once, *, max_attempts: int = MAX_RECONNECT_ATTEMPTS,
+                         auth_reject_limit: int = AUTH_REJECT_LIMIT,
+                         initial_backoff: int = RECONNECT_BACKOFF_INITIAL_SEC,
+                         max_backoff: int = RECONNECT_BACKOFF_MAX_SEC,
+                         healthy_session_sec: float = 60.0,
+                         sleep=asyncio.sleep, monotonic=time.monotonic) -> bool:
+    """Returns True only if stopped cleanly (never in production); after
+    max_attempts consecutive failures/short sessions returns False, and
+    after auth_reject_limit AUTH rejections raises AuthRejectedError.
+    A session lasting >= healthy_session_sec resets the failure count."""
+    attempts = 0
+    auth_failures = 0
+    backoff = max(1, initial_backoff)
+    while True:
+        started = monotonic()
+        try:
+            await run_once()
+        except AuthRejectedError as exc:
+            auth_failures += 1
+            attempts += 1
+            log.error("ALERT: relay AUTH rejected (%d/%d): %s", auth_failures, auth_reject_limit, exc)
+            if auth_failures >= auth_reject_limit:
+                log.error("ALERT: stopping reconnects after %d AUTH rejections — check HELIX_NSEC_HEX/HELIX_PUBKEY_HEX", auth_failures)
+                raise
+        except Exception as exc:
+            attempts += 1
+            log.error("Agent session failed (attempt %d/%d): %s", attempts, max_attempts, type(exc).__name__)
+        else:
+            duration = monotonic() - started
+            if duration >= healthy_session_sec:
+                attempts = 0
+                auth_failures = 0
+                backoff = max(1, initial_backoff)
+                log.info("Session ended cleanly after %.0fs; reconnecting", duration)
+                await sleep(backoff)
+                continue
+            attempts += 1
+            log.warning("Session ended quickly (attempt %d/%d)", attempts, max_attempts)
+        if attempts >= max_attempts:
+            log.error("ALERT: giving up after %d failed/short attempts", attempts)
+            return False
+        await sleep(backoff)
+        backoff = min(backoff * 2, max_backoff)
+
+
 async def main():
     _require_keys()
-    backoff = 5
-    while True:
-        try:
-            await run_agent()
-            backoff = 5
-        except Exception as exc:
-            log.error("Agent crashed (%s) — reconnecting in %ds", exc, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 120)
+    try:
+        finished_cleanly = await reconnect_loop(run_agent)
+    except AuthRejectedError as exc:
+        log.error("ALERT: helix-agent stopped: %s", exc)
+        raise SystemExit(1) from exc
+    if not finished_cleanly:
+        log.error("ALERT: helix-agent stopped after bounded reconnect attempts")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

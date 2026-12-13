@@ -296,6 +296,8 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.call_llm = AsyncMock(return_value="llm reply")
         agent.is_agent_voice_active = lambda: False
         agent.conversations.clear()
+        agent._seen_event_ids.clear()
+        agent._last_event_created_at = 0
 
     def tearDown(self):
         agent.call_llm = self._orig_llm
@@ -307,6 +309,8 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent._MEMORY_NAMESPACE_ENV = self._orig_ns_env
         agent.MEMORY_ENABLED = self._orig_enabled
         agent.conversations.clear()
+        agent._seen_event_ids.clear()
+        agent._last_event_created_at = 0
 
     async def test_voice_mention_in_chat_goes_to_llm(self):
         ws = FakeWS()
@@ -351,6 +355,34 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.call_llm.assert_awaited_once()
         self.assertEqual(len(ws2.sent), 1)
 
+    async def test_duplicate_delivery_suppressed(self):
+        ws = FakeWS()
+        ev = make_kind4("hello once")
+        await agent.handle_event(ws, ev)
+        await agent.handle_event(ws, ev)
+        agent.call_llm.assert_awaited_once()
+        self.assertEqual(len(ws.sent), 1)
+
+    async def test_stale_event_gets_no_reply(self):
+        ws = FakeWS()
+        ev = make_kind4("hello")
+        ev["created_at"] -= 7200
+        await agent.handle_event(ws, ev)
+        self.assertEqual(len(ws.sent), 0)
+        agent.call_llm.assert_not_awaited()
+
+    async def test_no_dm_bodies_in_logs(self):
+        ws = FakeWS()
+        user_secret = "USERSECRET-do-not-log-123"
+        reply_secret = "REPLYSECRET-do-not-log-456"
+        agent.call_llm = AsyncMock(return_value=reply_secret)
+        with self.assertLogs("helix-agent", level="INFO") as captured:
+            await agent.handle_event(ws, make_kind4(user_secret))
+        output = "\n".join(captured.output)
+        self.assertNotIn(user_secret, output)
+        self.assertNotIn(reply_secret, output)
+        self.assertEqual(len(ws.sent), 1)
+
     async def test_tampered_dm_gets_no_reply(self):
         ws = FakeWS()
         ev = make_kind4("hello")
@@ -358,6 +390,156 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         await agent.handle_event(ws, ev)
         self.assertEqual(len(ws.sent), 0)
         agent.call_llm.assert_not_awaited()
+
+class _FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+    def __call__(self):
+        return self.t
+
+class _AsyncCM:
+    def __init__(self, value):
+        self.value = value
+    async def __aenter__(self):
+        return self.value
+    async def __aexit__(self, *exc):
+        return False
+
+class _FakeRelayWS:
+    def __init__(self, messages):
+        self.messages = list(messages)
+        self.sent = []
+    async def recv(self):
+        return self.messages.pop(0)
+    async def send(self, message):
+        self.sent.append(message)
+    async def ping(self):
+        return None
+
+@requires_agent
+class HardeningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._orig_seen_max = agent.DEDUP_MAX_EVENTS
+        agent._seen_event_ids.clear()
+        agent._last_event_created_at = 0
+
+    def tearDown(self):
+        agent.DEDUP_MAX_EVENTS = self._orig_seen_max
+        agent._seen_event_ids.clear()
+        agent._last_event_created_at = 0
+
+    async def test_auth_rejection_stops_after_limit(self):
+        calls = []
+        delays = []
+        async def runner():
+            calls.append(1)
+            raise agent.AuthRejectedError("bad keys")
+        async def fake_sleep(s):
+            delays.append(s)
+        with self.assertRaises(agent.AuthRejectedError):
+            await agent.reconnect_loop(runner, max_attempts=10, auth_reject_limit=3,
+                                       initial_backoff=5, max_backoff=120,
+                                       sleep=fake_sleep, monotonic=_FakeClock())
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(delays, [5, 10])
+
+    async def test_bounded_retry_gives_up_with_bounded_backoff(self):
+        calls = []
+        delays = []
+        async def runner():
+            calls.append(1)
+            raise RuntimeError("relay down")
+        async def fake_sleep(s):
+            delays.append(s)
+        result = await agent.reconnect_loop(runner, max_attempts=4, auth_reject_limit=99,
+                                            initial_backoff=5, max_backoff=6,
+                                            sleep=fake_sleep, monotonic=_FakeClock())
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(delays, [5, 6, 6])  # grows, then capped
+
+    async def test_healthy_session_resets_failure_count(self):
+        clock = _FakeClock()
+        calls = []
+        async def runner():
+            calls.append(1)
+            if len(calls) == 3:
+                clock.t += 120  # healthy-length session, returns cleanly
+                return
+            raise RuntimeError("boom")
+        async def fake_sleep(s):
+            pass
+        result = await agent.reconnect_loop(runner, max_attempts=3, auth_reject_limit=99,
+                                            initial_backoff=1, max_backoff=2,
+                                            sleep=fake_sleep, monotonic=clock)
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 6)  # 2 fails + healthy(reset) + 3 fails
+
+    def test_dedup_and_bound(self):
+        self.assertFalse(agent._is_duplicate_event("evt-a"))
+        self.assertTrue(agent._is_duplicate_event("evt-a"))
+        agent._seen_event_ids.clear()
+        agent.DEDUP_MAX_EVENTS = 3
+        for eid in ["e1", "e2", "e3", "e4"]:
+            self.assertFalse(agent._is_duplicate_event(eid))
+        self.assertLessEqual(len(agent._seen_event_ids), 3)
+        self.assertFalse(agent._is_duplicate_event("e1"))  # evicted oldest
+
+    def test_time_window(self):
+        now = 1700000000.0
+        self.assertFalse(agent._is_stale_event({"created_at": now - 3600}, now=now))
+        self.assertTrue(agent._is_stale_event({"created_at": now - 3601}, now=now))
+        self.assertFalse(agent._is_stale_event({"created_at": now + 300}, now=now))
+        self.assertTrue(agent._is_stale_event({"created_at": now + 301}, now=now))
+        self.assertTrue(agent._is_stale_event({}, now=now))
+        self.assertTrue(agent._is_stale_event({"created_at": "x"}, now=now))
+
+    def test_subscription_since_advances_with_last_seen(self):
+        now = 1700000000
+        self.assertEqual(agent._subscription_since(now), now - agent.EVENT_MAX_AGE_SEC)
+        agent._last_event_created_at = now - 100
+        self.assertEqual(agent._subscription_since(now), now - 100 - 300)
+
+    async def test_spawn_bounded_backpressure(self):
+        import asyncio as _asyncio
+        release = _asyncio.Event()
+        state = {"active": 0, "peak": 0}
+        orig = agent.handle_event
+        async def blocking_handle(ws, event):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await release.wait()
+            state["active"] -= 1
+        agent.handle_event = blocking_handle
+        try:
+            sem = _asyncio.Semaphore(1)
+            t1 = await agent.spawn_bounded_event(sem, FakeWS(), {"id": "x1"})
+            with self.assertRaises(_asyncio.TimeoutError):
+                await _asyncio.wait_for(agent.spawn_bounded_event(sem, FakeWS(), {"id": "x2"}), timeout=0.3)
+            release.set()
+            await t1
+        finally:
+            agent.handle_event = orig
+        self.assertEqual(state["peak"], 1)
+
+    async def test_upfront_auth_rejection_raises(self):
+        import unittest.mock as mock
+        fake = _FakeRelayWS([json.dumps(["AUTH", "challenge-1"]), json.dumps(["OK", "auth", False])])
+        with mock.patch.object(agent.websockets, "connect", lambda *a, **k: _AsyncCM(fake)):
+            with self.assertRaises(agent.AuthRejectedError):
+                await agent.run_agent()
+
+    async def test_midsession_auth_rejection_raises(self):
+        import unittest.mock as mock
+        fake = _FakeRelayWS([
+            json.dumps(["NOTICE", "no upfront auth"]),
+            json.dumps(["AUTH", "challenge-2"]),
+            json.dumps(["OK", "auth", False]),
+        ])
+        with mock.patch.object(agent.websockets, "connect", lambda *a, **k: _AsyncCM(fake)):
+            with self.assertRaises(agent.AuthRejectedError):
+                await agent.run_agent()
+
 
 if __name__ == "__main__":
     unittest.main()
