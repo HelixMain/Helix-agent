@@ -52,6 +52,19 @@ CALL_SIGNAL_TYPES = frozenset({
 _CALL_ID_RE = re.compile(r"\A[0-9a-fA-F]{16}\Z")  # contract: 16 hex, matched exactly
 MAX_HISTORY     = 20
 CONTEXT_TURNS   = 6
+# Conversation memory in minipae (Round 3). ASSUMED config pending the
+# published OMO session-context contract / Minipae shared-namespace API:
+# namespace defaults to "helix-agent", slug is
+# mem/<namespace>/conversations/<sender_pubkey>, value is JSON
+# {v, namespace, sender, turns:[{role, content}]}. Same slug for text
+# and voice, so both surfaces recall one history per sender. Exact
+# agent-voice namespace, relay config, and the verified acting_hash +
+# resolved-namespace + scoped-grant contract are interface needs for
+# Bino to confirm; if they differ, only these env values / slug builder
+# need to change. HELIX_MEMORY=0 disables persistence (RAM fallback).
+MEMORY_ENABLED   = os.environ.get("HELIX_MEMORY", "1").lower() not in {"0", "false", "no"}
+MEMORY_NAMESPACE = os.environ.get("HELIX_MEMORY_NAMESPACE", "helix-agent")
+MEMORY_RELAYS    = [r.strip() for r in os.environ.get("HELIX_MEMORY_RELAYS", "").split(",") if r.strip()]
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 def _log_handlers() -> list[logging.Handler]:
@@ -177,16 +190,107 @@ def read_omnirouter_key() -> str:
         return fh.read().strip()
 
 
-# ── Conversation store ────────────────────────────────────────────────────────
+# ── Conversation store (minipae-persisted, RAM fallback) ─────────────────────
+# The deque below is now only a write-through cache/fallback. When a
+# minipae client is available it is the source of truth: get_context
+# reads the persisted head for this sender's slug, store_turn does a
+# synchronous read-modify-write (atomic within the event loop, since
+# there is no await between load and save). Any memory failure logs
+# and falls back to RAM instead of dropping the chat turn.
 conversations: dict[str, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+_memory_client = None
+_memory_client_override = None  # test seam: fake client with set/get/list
+
+
+def _get_memory_client():
+    if _memory_client_override is not None:
+        return _memory_client_override
+    global _memory_client
+    if _memory_client is None:
+        if not SK_BYTES or not PUB_BYTES:
+            return None
+        try:
+            _memory_client = minipae.NipaeClient(
+                seckey=SK_BYTES,
+                owner_pubkey=PUB_BYTES,
+                relays=MEMORY_RELAYS or None,
+            )
+        except Exception as exc:
+            log.warning("minipae memory client unavailable: %s", exc)
+            return None
+    return _memory_client
+
+
+def conversation_slug(sender_pubkey: str) -> str:
+    return minipae.build_slug(MEMORY_NAMESPACE, "conversations", sender_pubkey)
+
+
+def _load_persisted_turns(sender_pubkey: str) -> list[dict]:
+    client = _get_memory_client()
+    if client is None:
+        return []
+    try:
+        raw = client.get(conversation_slug(sender_pubkey))
+        if not raw:
+            return []
+        data = json.loads(raw)
+        turns = data.get("turns") if isinstance(data, dict) else data
+        if not isinstance(turns, list):
+            return []
+        clean = [
+            {"role": t["role"], "content": t["content"]}
+            for t in turns
+            if isinstance(t, dict) and isinstance(t.get("role"), str) and isinstance(t.get("content"), str)
+        ]
+        return clean[-MAX_HISTORY:]
+    except Exception as exc:
+        log.warning("minipae memory load failed for sender=%s: %s", sender_pubkey[:12], exc)
+        return []
+
+
+def _save_persisted_turns(sender_pubkey: str, turns: list[dict]) -> bool:
+    client = _get_memory_client()
+    if client is None:
+        return False
+    try:
+        value = json.dumps({
+            "v": 1,
+            "namespace": MEMORY_NAMESPACE,
+            "sender": sender_pubkey,
+            "turns": turns[-MAX_HISTORY:],
+        })
+        ok = client.set(conversation_slug(sender_pubkey), value)
+        if not ok:
+            log.warning("minipae memory save returned not-ok for sender=%s", sender_pubkey[:12])
+        return bool(ok)
+    except Exception as exc:
+        log.warning("minipae memory save failed for sender=%s: %s", sender_pubkey[:12], exc)
+        return False
 
 
 def get_context(sender_pubkey: str) -> list[dict]:
+    if MEMORY_ENABLED:
+        persisted = _load_persisted_turns(sender_pubkey)
+        if persisted:
+            # Reseed the RAM cache from the persisted head (post-restart /
+            # voice-surface recall of text history uses this same path).
+            dq = conversations[sender_pubkey]
+            dq.clear()
+            dq.extend(persisted)
+            return persisted[-CONTEXT_TURNS:]
     return list(conversations[sender_pubkey])[-CONTEXT_TURNS:]
 
 
 def store_turn(sender_pubkey: str, role: str, content: str):
-    conversations[sender_pubkey].append({"role": role, "content": content})
+    turn = {"role": role, "content": content}
+    conversations[sender_pubkey].append(turn)
+    if not MEMORY_ENABLED:
+        return
+    persisted = _load_persisted_turns(sender_pubkey)
+    # Persisted history + new turn; if nothing persisted yet, seed the
+    # store from the full RAM deque (includes the new turn).
+    turns = (persisted + [turn]) if persisted else list(conversations[sender_pubkey])
+    _save_persisted_turns(sender_pubkey, turns)
 
 
 # ── agent-voice presence ──────────────────────────────────────────────────────

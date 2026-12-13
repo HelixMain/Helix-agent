@@ -180,6 +180,78 @@ class CallSignallingTests(unittest.TestCase):
         self.assertEqual(len(kinds), len(set(kinds)))  # 1059 appears once
         self.assertIn(24133, kinds)
 
+class FakeMemoryClient:
+    """Offline stand-in for minipae.NipaeClient set/get/list by slug."""
+    def __init__(self, fail=False):
+        self.store = {}
+        self.fail = fail
+    def set(self, slug, value):
+        if self.fail:
+            raise RuntimeError("fake memory backend down")
+        self.store[slug] = value
+        return True
+    def get(self, slug):
+        return self.store.get(slug)
+    def list(self, prefix=None):
+        return {k: v for k, v in self.store.items() if prefix is None or k.startswith(prefix)}
+
+@requires_agent
+class ConversationMemoryTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_override = agent._memory_client_override
+        self._orig_ns = agent.MEMORY_NAMESPACE
+        self._orig_enabled = agent.MEMORY_ENABLED
+        self.fake = FakeMemoryClient()
+        agent._memory_client_override = self.fake
+        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent.MEMORY_ENABLED = True
+        agent.conversations.clear()
+
+    def tearDown(self):
+        agent._memory_client_override = self._orig_override
+        agent.MEMORY_NAMESPACE = self._orig_ns
+        agent.MEMORY_ENABLED = self._orig_enabled
+        agent.conversations.clear()
+
+    def test_slug_uses_assumed_namespace(self):
+        self.assertEqual(agent.conversation_slug(pub(2)), "mem/helix-agent-test-a/conversations/" + pub(2))
+        self.assertTrue(agent.MEMORY_NAMESPACE)  # assumed default documented in agent.py
+
+    def test_read_back_after_ram_clear_same_history(self):
+        # Text surface stores; a later recall (e.g. voice surface, or
+        # after restart) reads the same persisted history with RAM empty.
+        agent.store_turn(pub(2), "user", "hello from text")
+        agent.store_turn(pub(2), "assistant", "hi")
+        self.assertIn(agent.conversation_slug(pub(2)), self.fake.store)
+        agent.conversations.clear()
+        ctx = agent.get_context(pub(2))
+        self.assertEqual(ctx, [{"role": "user", "content": "hello from text"}, {"role": "assistant", "content": "hi"}])
+
+    def test_cross_namespace_isolation(self):
+        agent.store_turn(pub(2), "user", "only-in-namespace-a")
+        agent.conversations.clear()
+        agent.MEMORY_NAMESPACE = "helix-agent-test-b"
+        self.assertEqual(agent.get_context(pub(2)), [])
+        agent.store_turn(pub(2), "user", "only-in-namespace-b")
+        agent.conversations.clear()
+        self.assertEqual([t["content"] for t in agent.get_context(pub(2))], ["only-in-namespace-b"])
+        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent.conversations.clear()
+        self.assertEqual([t["content"] for t in agent.get_context(pub(2))], ["only-in-namespace-a"])
+        # Slugs really are namespaced apart in the shared store.
+        self.assertEqual(len(self.fake.store), 2)
+
+    def test_memory_disabled_uses_ram_only(self):
+        agent.MEMORY_ENABLED = False
+        agent.store_turn(pub(2), "user", "ram only")
+        self.assertEqual(self.fake.store, {})
+        self.assertEqual(agent.get_context(pub(2)), [{"role": "user", "content": "ram only"}])
+
+    def test_backend_failure_falls_back_to_ram(self):
+        agent._memory_client_override = FakeMemoryClient(fail=True)
+        agent.store_turn(pub(2), "user", "still kept in ram")  # must not raise
+        self.assertEqual(agent.get_context(pub(2)), [{"role": "user", "content": "still kept in ram"}])
+
 class FakeWS:
     def __init__(self):
         self.sent = []
@@ -192,6 +264,12 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         self._orig_llm = agent.call_llm
         self._orig_voice = agent.is_agent_voice_active
         self._orig_kinds = agent.CALL_SIGNAL_KINDS
+        self._orig_override = agent._memory_client_override
+        self._orig_ns = agent.MEMORY_NAMESPACE
+        self._orig_enabled = agent.MEMORY_ENABLED
+        agent._memory_client_override = FakeMemoryClient()  # offline, no relay/network
+        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent.MEMORY_ENABLED = True
         agent.call_llm = AsyncMock(return_value="llm reply")
         agent.is_agent_voice_active = lambda: False
         agent.conversations.clear()
@@ -200,6 +278,9 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.call_llm = self._orig_llm
         agent.is_agent_voice_active = self._orig_voice
         agent.CALL_SIGNAL_KINDS = self._orig_kinds
+        agent._memory_client_override = self._orig_override
+        agent.MEMORY_NAMESPACE = self._orig_ns
+        agent.MEMORY_ENABLED = self._orig_enabled
         agent.conversations.clear()
 
     async def test_voice_mention_in_chat_goes_to_llm(self):
