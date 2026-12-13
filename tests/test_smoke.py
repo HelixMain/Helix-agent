@@ -200,22 +200,39 @@ class ConversationMemoryTests(unittest.TestCase):
     def setUp(self):
         self._orig_override = agent._memory_client_override
         self._orig_ns = agent.MEMORY_NAMESPACE
+        self._orig_card_id = agent.MEMORY_CARD_ID
+        self._orig_ns_env = agent._MEMORY_NAMESPACE_ENV
         self._orig_enabled = agent.MEMORY_ENABLED
         self.fake = FakeMemoryClient()
         agent._memory_client_override = self.fake
-        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent._MEMORY_NAMESPACE_ENV = ""
+        agent.MEMORY_CARD_ID = "test-a"
+        agent.MEMORY_NAMESPACE = agent.memory_namespace_for("test-a")
         agent.MEMORY_ENABLED = True
         agent.conversations.clear()
 
     def tearDown(self):
         agent._memory_client_override = self._orig_override
         agent.MEMORY_NAMESPACE = self._orig_ns
+        agent.MEMORY_CARD_ID = self._orig_card_id
+        agent._MEMORY_NAMESPACE_ENV = self._orig_ns_env
         agent.MEMORY_ENABLED = self._orig_enabled
         agent.conversations.clear()
 
-    def test_slug_uses_assumed_namespace(self):
-        self.assertEqual(agent.conversation_slug(pub(2)), "mem/helix-agent-test-a/conversations/" + pub(2))
-        self.assertTrue(agent.MEMORY_NAMESPACE)  # assumed default documented in agent.py
+    def test_slug_uses_contract_card_namespace(self):
+        # OMO d04ecb3 contract: mem/card/<card_id>/conversations/<sender>
+        self.assertEqual(agent.memory_namespace_for("test-a"), "card/test-a")
+        self.assertEqual(agent.conversation_slug(pub(2)), "mem/card/test-a/conversations/" + pub(2))
+        self.assertEqual(agent.MEMORY_NAMESPACE, "card/test-a")
+
+    def test_derive_card_id_precedence(self):
+        import unittest.mock as mock
+        with mock.patch.dict(os.environ, {"HELIX_CARD_ID": "envcard"}):
+            self.assertEqual(agent._derive_card_id({"card_id": "fromcard"}), "envcard")
+        with mock.patch.dict(os.environ, {"HELIX_CARD_ID": ""}):
+            self.assertEqual(agent._derive_card_id({"card_id": "fromcard"}), "fromcard")
+            self.assertEqual(agent._derive_card_id({"identity": {"id": "id9"}}), "id9")
+            self.assertEqual(agent._derive_card_id({}), "helix-agent")
 
     def test_read_back_after_ram_clear_same_history(self):
         # Text surface stores; a later recall (e.g. voice surface, or
@@ -230,12 +247,14 @@ class ConversationMemoryTests(unittest.TestCase):
     def test_cross_namespace_isolation(self):
         agent.store_turn(pub(2), "user", "only-in-namespace-a")
         agent.conversations.clear()
-        agent.MEMORY_NAMESPACE = "helix-agent-test-b"
+        agent.MEMORY_CARD_ID = "test-b"
+        agent.MEMORY_NAMESPACE = agent.memory_namespace_for("test-b")
         self.assertEqual(agent.get_context(pub(2)), [])
         agent.store_turn(pub(2), "user", "only-in-namespace-b")
         agent.conversations.clear()
         self.assertEqual([t["content"] for t in agent.get_context(pub(2))], ["only-in-namespace-b"])
-        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent.MEMORY_CARD_ID = "test-a"
+        agent.MEMORY_NAMESPACE = agent.memory_namespace_for("test-a")
         agent.conversations.clear()
         self.assertEqual([t["content"] for t in agent.get_context(pub(2))], ["only-in-namespace-a"])
         # Slugs really are namespaced apart in the shared store.
@@ -266,9 +285,13 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         self._orig_kinds = agent.CALL_SIGNAL_KINDS
         self._orig_override = agent._memory_client_override
         self._orig_ns = agent.MEMORY_NAMESPACE
+        self._orig_card_id = agent.MEMORY_CARD_ID
+        self._orig_ns_env = agent._MEMORY_NAMESPACE_ENV
         self._orig_enabled = agent.MEMORY_ENABLED
         agent._memory_client_override = FakeMemoryClient()  # offline, no relay/network
-        agent.MEMORY_NAMESPACE = "helix-agent-test-a"
+        agent._MEMORY_NAMESPACE_ENV = ""
+        agent.MEMORY_CARD_ID = "test-a"
+        agent.MEMORY_NAMESPACE = agent.memory_namespace_for("test-a")
         agent.MEMORY_ENABLED = True
         agent.call_llm = AsyncMock(return_value="llm reply")
         agent.is_agent_voice_active = lambda: False
@@ -280,6 +303,8 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.CALL_SIGNAL_KINDS = self._orig_kinds
         agent._memory_client_override = self._orig_override
         agent.MEMORY_NAMESPACE = self._orig_ns
+        agent.MEMORY_CARD_ID = self._orig_card_id
+        agent._MEMORY_NAMESPACE_ENV = self._orig_ns_env
         agent.MEMORY_ENABLED = self._orig_enabled
         agent.conversations.clear()
 

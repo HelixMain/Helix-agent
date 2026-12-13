@@ -52,19 +52,21 @@ CALL_SIGNAL_TYPES = frozenset({
 _CALL_ID_RE = re.compile(r"\A[0-9a-fA-F]{16}\Z")  # contract: 16 hex, matched exactly
 MAX_HISTORY     = 20
 CONTEXT_TURNS   = 6
-# Conversation memory in minipae (Round 3). ASSUMED config pending the
-# published OMO session-context contract / Minipae shared-namespace API:
-# namespace defaults to "helix-agent", slug is
-# mem/<namespace>/conversations/<sender_pubkey>, value is JSON
-# {v, namespace, sender, turns:[{role, content}]}. Same slug for text
-# and voice, so both surfaces recall one history per sender. Exact
-# agent-voice namespace, relay config, and the verified acting_hash +
-# resolved-namespace + scoped-grant contract are interface needs for
-# Bino to confirm; if they differ, only these env values / slug builder
-# need to change. HELIX_MEMORY=0 disables persistence (RAM fallback).
-MEMORY_ENABLED   = os.environ.get("HELIX_MEMORY", "1").lower() not in {"0", "false", "no"}
-MEMORY_NAMESPACE = os.environ.get("HELIX_MEMORY_NAMESPACE", "helix-agent")
-MEMORY_RELAYS    = [r.strip() for r in os.environ.get("HELIX_MEMORY_RELAYS", "").split(",") if r.strip()]
+# Conversation memory in minipae (Round 3). Published contract
+# (OMO d04ecb3, via Bino): ONE namespace for all channels,
+# mem/card/<card_id> — memory_namespace_for(card_id) — the same
+# namespace agent-voice card_memory uses. Slug written here:
+# mem/card/<card_id>/conversations/<sender_pubkey> (build_slug segment
+# form; a slashed namespace string would flatten to card-<id>). Value
+# JSON {v, namespace, sender, turns:[{role, content}]}; same slug for
+# text and voice, so both surfaces recall one history per sender.
+# card_id resolves env HELIX_CARD_ID > card card_id/id > identity
+# card_id/id > "helix-agent" placeholder. HELIX_MEMORY_NAMESPACE is an
+# escape-hatch override only; default is always the contract value.
+# HELIX_MEMORY=0 disables persistence (RAM fallback).
+MEMORY_ENABLED        = os.environ.get("HELIX_MEMORY", "1").lower() not in {"0", "false", "no"}
+_MEMORY_NAMESPACE_ENV = os.environ.get("HELIX_MEMORY_NAMESPACE", "")
+MEMORY_RELAYS         = [r.strip() for r in os.environ.get("HELIX_MEMORY_RELAYS", "").split(",") if r.strip()]
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 def _log_handlers() -> list[logging.Handler]:
@@ -185,6 +187,32 @@ BUSINESS_CARD = load_business_card(CARD_PATH)
 SYSTEM_PROMPT = compile_system_prompt(BUSINESS_CARD)
 
 
+def memory_namespace_for(card_id: str) -> str:
+    """OMO session-context contract (d04ecb3): one namespace per card."""
+    return f"card/{card_id}"
+
+
+def _derive_card_id(card: dict | None = None) -> str:
+    env_id = os.environ.get("HELIX_CARD_ID", "").strip()
+    if env_id:
+        return env_id.replace("/", "-").replace(" ", "-")
+    card = BUSINESS_CARD if card is None else card
+    if isinstance(card, dict):
+        for source in (card, card.get("identity") or {}):
+            if isinstance(source, dict):
+                for key in ("card_id", "id"):
+                    value = source.get(key)
+                    if value:
+                        cleaned = str(value).strip().replace("/", "-").replace(" ", "-")
+                        if cleaned and cleaned not in {".", ".."}:
+                            return cleaned
+    return "helix-agent"  # placeholder until a card/env card_id is configured
+
+
+MEMORY_CARD_ID = _derive_card_id()
+MEMORY_NAMESPACE = _MEMORY_NAMESPACE_ENV or memory_namespace_for(MEMORY_CARD_ID)
+
+
 def read_omnirouter_key() -> str:
     with open(OMNIROUTER_KEY_FILE) as fh:
         return fh.read().strip()
@@ -222,7 +250,11 @@ def _get_memory_client():
 
 
 def conversation_slug(sender_pubkey: str) -> str:
-    return minipae.build_slug(MEMORY_NAMESPACE, "conversations", sender_pubkey)
+    # Contract form via segments: mem/card/<card_id>/conversations/<sender>
+    # (build_slug("card/<id>", ...) would flatten to mem/card-<id>/...).
+    if _MEMORY_NAMESPACE_ENV:
+        return minipae.build_slug(_MEMORY_NAMESPACE_ENV, "conversations", sender_pubkey)
+    return minipae.build_slug("card", MEMORY_CARD_ID, "conversations", sender_pubkey)
 
 
 def _load_persisted_turns(sender_pubkey: str) -> list[dict]:
