@@ -54,6 +54,8 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_TASK_MAX_STEPS` | `12` | Per-task agent-action (model/tool step) cap. An ACP session's steps accumulate across its prompts. |
 | `HELIX_RECEIPTS_PATH` | `<state dir>/receipts.jsonl` | Append-only task receipt log (owner-only, mode 0600). |
 | `HELIX_STATE_DIR` | `<log directory>/helix-state` | Directory for receipts and on-disk task/session state. |
+| `HELIX_APPROVAL_TTL_SEC` | `300` | Lifetime of an issued approval token, seconds. |
+| `HELIX_APPROVAL_STORE` | `<state dir>/used-approvals.json` | Consumed approval-token digests (single use across restarts). |
 
 Non-env constants provisioning cannot change yet (model port is a
 later tranche): OmniRouter base URL, key file path, and model id are
@@ -80,6 +82,27 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   wall timestamps. Never message bodies, prompts, credentials or model
   output. File is created mode 0600; append failures log and degrade,
   they do not crash the chat path.
+
+## Human approval gates
+
+- Declared consequential actions (code list, `CONSEQUENTIAL_ACTIONS`):
+  `send_message`, `payment`, `purchase`, `transfer_funds`, `delete_data`,
+  `publish`, `post_public`, `change_permissions`. Harmless actions run
+  without a token; env cannot shrink the list.
+- `agent.approve_action(action, params, ttl)` mints a token:
+  `appr1.<expiry>.<mac>` where `mac` is HMAC-SHA256 over action, a SHA-256
+  of the canonical JSON params, and the expiry, keyed by the agent
+  identity secret. Tokens are bound to the exact action and params.
+- `agent.run_guarded_action(...)` is the enforcement point for tool and
+  outbound-action handlers: it refuses a missing, malformed, expired,
+  mismatched or already-used token before the handler runs, logs
+  `APPROVAL REFUSED action=<name> reason=<code>` at ERROR, and appends an
+  `approval` audit record (decision + params digest only, never params or
+  bodies) to `HELIX_RECEIPTS_PATH`.
+- Tokens are single use; consumed digests persist in `HELIX_APPROVAL_STORE`
+  so a restart cannot replay an old approval.
+- If no identity secret is configured, approvals cannot be issued and every
+  consequential action is refused (`not-configured`), fail-closed.
 
 ## Dedup store
 

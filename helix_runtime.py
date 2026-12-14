@@ -19,6 +19,7 @@ never message bodies, credentials or model prompts.
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -200,3 +201,154 @@ class TaskBudget:
         else:
             status = "error"
         return self.finish(status, detail or type(exc).__name__)
+
+
+# ── Human approval gates ─────────────────────────────────────────────────────
+# Declared consequential actions. Anything on this list needs a valid
+# approval token before execution; harmless actions do not. Env cannot
+# shrink the list (security); future tool registration can extend it.
+CONSEQUENTIAL_ACTIONS = frozenset({
+    "send_message",      # outbound message to a person
+    "payment",
+    "purchase",
+    "transfer_funds",
+    "delete_data",
+    "publish",
+    "post_public",
+    "change_permissions",
+})
+
+APPROVAL_VERSION = "appr1"
+
+
+class ApprovalRequired(PermissionError):
+    """A consequential action was attempted without a valid approval."""
+
+    def __init__(self, action: str, reason: str):
+        super().__init__(f"approval required for {action}: {reason}")
+        self.action = action
+        self.reason = reason
+
+
+def _approval_ttl() -> int:
+    return _env_int("HELIX_APPROVAL_TTL_SEC", 300)
+
+
+def approval_store_path() -> Path:
+    override = os.environ.get("HELIX_APPROVAL_STORE", "").strip()
+    return Path(override) if override else state_dir() / "used-approvals.json"
+
+
+def _canonical_params(params) -> str:
+    payload = json.dumps(params, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _approval_mac(secret: bytes, action: str, params_digest: str, expiry: int) -> str:
+    message = f"{action}\n{params_digest}\n{expiry}".encode()
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()[:32]
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _load_used_approvals(now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(approval_store_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        digest: float(expiry)
+        for digest, expiry in data.items()
+        if isinstance(digest, str) and len(digest) == 64
+        and isinstance(expiry, (int, float)) and not isinstance(expiry, bool)
+        and float(expiry) > now
+    }
+
+
+def _save_used_approvals(used: dict) -> bool:
+    path = approval_store_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(used))
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        return True
+    except OSError as exc:
+        log.warning("runtime: could not persist used approvals: %s", type(exc).__name__)
+        return False
+
+
+def issue_approval(action: str, params, *, secret: bytes, ttl: int | None = None,
+                   now: float | None = None) -> str:
+    """Mint a single-use approval token bound to action + params + expiry."""
+    if not secret:
+        raise RuntimeError("identity secret required to issue approval tokens")
+    now = time.time() if now is None else now
+    expiry = int(now + (_approval_ttl() if ttl is None else ttl))
+    mac = _approval_mac(secret, action, _canonical_params(params), expiry)
+    return f"{APPROVAL_VERSION}.{expiry}.{mac}"
+
+
+def check_approval(action: str, params, token: str | None, *, secret: bytes,
+                   now: float | None = None) -> tuple[bool, str]:
+    """Return (ok, reason). Reasons: malformed, expired, mismatch,
+    already-used, not-configured. Never consumes the token."""
+    if not secret:
+        return False, "not-configured"
+    if not isinstance(token, str) or token.count(".") != 2:
+        return False, "malformed"
+    version, expiry_text, mac = token.split(".")
+    if version != APPROVAL_VERSION:
+        return False, "malformed"
+    try:
+        expiry = int(expiry_text)
+    except ValueError:
+        return False, "malformed"
+    now = time.time() if now is None else now
+    if expiry <= now:
+        return False, "expired"
+    expected = _approval_mac(secret, action, _canonical_params(params), expiry)
+    if not hmac.compare_digest(expected, mac):
+        return False, "mismatch"
+    if _token_digest(token) in _load_used_approvals(now):
+        return False, "already-used"
+    return True, "ok"
+
+
+def require_approval(action: str, params, token: str | None, *, secret: bytes,
+                     now: float | None = None) -> None:
+    """Enforce approval for a consequential action; consumes the token."""
+    ok, reason = check_approval(action, params, token, secret=secret, now=now)
+    if not ok:
+        raise ApprovalRequired(action, reason)
+    used = _load_used_approvals(now)
+    _version, expiry_text, _mac = token.split(".")
+    used[_token_digest(token)] = float(int(expiry_text))
+    if len(used) > 1000:
+        for digest in sorted(used, key=used.get)[: len(used) - 1000]:
+            del used[digest]
+    _save_used_approvals(used)
+
+
+def audit_approval(action: str, params, ok: bool, reason: str, *,
+                   receipts: str | Path | None = None, extra: dict | None = None) -> dict:
+    """Append an approval decision to the audit log (digest, never params)."""
+    record = {
+        "v": RECEIPT_VERSION,
+        "receipt": "approval",
+        "action": action,
+        "params_digest": _canonical_params(params),
+        "decision": "approved" if ok else "refused",
+        "reason": reason,
+    }
+    if extra:
+        record.update(extra)
+    _append_jsonl(Path(receipts) if receipts else receipts_path(), record)
+    return record

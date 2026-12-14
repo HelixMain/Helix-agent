@@ -234,5 +234,90 @@ class DmExecutionLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("assistant", [t["role"] for t in agent.get_context(pub(2))])
 
 
+@requires_runtime
+class ApprovalGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="helix-approval-")
+        self.receipts = str(pathlib.Path(self.tmp) / "receipts.jsonl")
+        self.store = str(pathlib.Path(self.tmp) / "used-approvals.json")
+        self._env = mock.patch.dict(os.environ, {
+            "HELIX_RECEIPTS_PATH": self.receipts,
+            "HELIX_APPROVAL_STORE": self.store,
+        })
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_harmless_action_runs_without_token(self):
+        result = agent.run_guarded_action("read_status", {}, None, lambda: "ok")
+        self.assertEqual(result, "ok")
+
+    def test_unapproved_consequential_action_refused_and_logged(self):
+        called = []
+        with self.assertLogs("helix-agent", level="ERROR") as captured:
+            with self.assertRaises(runtime.ApprovalRequired) as ctx:
+                agent.run_guarded_action(
+                    "send_message", {"to": "bob", "text": "secret body"}, None,
+                    lambda: called.append(1))
+        self.assertEqual(called, [])
+        self.assertEqual(ctx.exception.reason, "malformed")
+        self.assertTrue(any("APPROVAL REFUSED action=send_message" in line
+                            for line in captured.output))
+        records = read_receipts(self.receipts)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["receipt"], "approval")
+        self.assertEqual(records[0]["decision"], "refused")
+        self.assertEqual(records[0]["action"], "send_message")
+        self.assertNotIn("secret body", json.dumps(records[0]))
+        self.assertEqual(len(records[0]["params_digest"]), 64)
+
+    def test_valid_token_allows_exactly_one_execution(self):
+        params = {"to": "bob", "text": "hi"}
+        token = agent.approve_action("send_message", params)
+        called = []
+        result = agent.run_guarded_action("send_message", params, token,
+                                          lambda: called.append(1) or "sent")
+        self.assertEqual(result, "sent")
+        self.assertEqual(called, [1])
+        with self.assertLogs("helix-agent", level="ERROR"):
+            with self.assertRaises(runtime.ApprovalRequired):
+                agent.run_guarded_action("send_message", params, token, lambda: called.append(1))
+        self.assertEqual(called, [1])  # replay blocked
+        decisions = [r["decision"] for r in read_receipts(self.receipts)]
+        self.assertEqual(decisions, ["approved", "refused"])
+
+    def test_token_bound_to_action_and_params(self):
+        token = agent.approve_action("send_message", {"to": "bob", "text": "hi"})
+        with self.assertLogs("helix-agent", level="ERROR"):
+            with self.assertRaises(runtime.ApprovalRequired) as ctx:
+                agent.run_guarded_action("send_message", {"to": "eve", "text": "hi"},
+                                         token, lambda: None)
+        self.assertEqual(ctx.exception.reason, "mismatch")
+        with self.assertLogs("helix-agent", level="ERROR"):
+            with self.assertRaises(runtime.ApprovalRequired):
+                agent.run_guarded_action("payment", {"to": "bob", "text": "hi"},
+                                         token, lambda: None)
+
+    def test_expired_and_tampered_tokens_refused(self):
+        token = runtime.issue_approval("payment", {"amount": 10},
+                                       secret=agent.SK_BYTES, ttl=5, now=1000)
+        ok, reason = runtime.check_approval("payment", {"amount": 10}, token,
+                                            secret=agent.SK_BYTES, now=1000)
+        self.assertEqual((ok, reason), (True, "ok"))
+        ok, reason = runtime.check_approval("payment", {"amount": 10}, token,
+                                            secret=agent.SK_BYTES, now=1006)
+        self.assertEqual((ok, reason), (False, "expired"))
+        version, expiry, mac = token.split(".")
+        tampered = f"{version}.{expiry}.{'0' * len(mac)}"
+        ok, reason = runtime.check_approval("payment", {"amount": 10}, tampered,
+                                            secret=agent.SK_BYTES, now=1000)
+        self.assertEqual((ok, reason), (False, "mismatch"))
+
+    def test_consequential_list_is_declared(self):
+        for action in ("send_message", "payment", "purchase", "delete_data", "publish"):
+            self.assertIn(action, runtime.CONSEQUENTIAL_ACTIONS)
+
+
 if __name__ == "__main__":
     unittest.main()

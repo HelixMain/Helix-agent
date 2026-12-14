@@ -609,6 +609,33 @@ def cap_reply(cap: str, budget) -> str:
             f"({budget.max_steps} actions). The stop was recorded. Ask again to continue.")
 
 
+# ── Consequential-action approval gate ──────────────────────────────────────
+def approve_action(action: str, params, ttl: int | None = None) -> str:
+    """Mint a single-use approval token for action + params (owner action)."""
+    token = runtime.issue_approval(action, params, secret=SK_BYTES, ttl=ttl)
+    log.info("Approval token issued action=%s", action)
+    return token
+
+
+def run_guarded_action(action: str, params, approval_token: str | None, handler, *args, **kwargs):
+    """Single enforcement point for consequential actions (tools, sends).
+
+    Harmless actions run directly. A declared consequential action needs a
+    valid, unexpired, unused token bound to exactly these params; a missing
+    or invalid token refuses the handler, logs at ERROR and writes an
+    approval audit record, so a refusal is never silent.
+    """
+    if action in runtime.CONSEQUENTIAL_ACTIONS:
+        try:
+            runtime.require_approval(action, params, approval_token, secret=SK_BYTES)
+        except runtime.ApprovalRequired as exc:
+            runtime.audit_approval(action, params, False, exc.reason)
+            log.error("APPROVAL REFUSED action=%s reason=%s", action, exc.reason)
+            raise
+        runtime.audit_approval(action, params, True, "ok")
+    return handler(*args, **kwargs)
+
+
 def build_dm_filter(since: int) -> dict:
     return {
         "kinds": sorted({4, 1059} | set(CALL_SIGNAL_KINDS)),
