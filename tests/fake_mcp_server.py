@@ -16,6 +16,9 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
     {"name": "boom", "description": "Always fails",
      "inputSchema": {"type": "object", "properties": {}}},
+    # A tool the server deliberately lists without an inputSchema, so tool
+    # health can prove "no-schema" is refused by name rather than guessed.
+    {"name": "plain", "description": "No declared input schema"},
 ]
 
 

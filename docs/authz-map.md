@@ -98,6 +98,13 @@ it, so the environment can narrow or re-point the list but the config remains
 the authority when the variable is unset. An MCP stdio `command` is executed as
 written: it is config, and config is operator-owned.
 
+The tool readiness probe (`tool_health.py`, reached only through `--health`)
+opens one connection per declared MCP server and reads `tools/list`; it never
+calls a tool, never spends an approval token, and never prints a credential.
+It can therefore tell an operator "this server answered and lists the tool"
+and nothing more: a probe result is a readiness claim about the declaration
+and the connection, not proof that a consequential action would be allowed.
+
 ## 5. CLI
 
 Who can call it: whoever can run the process on this host; the CLI is not a
@@ -109,7 +116,7 @@ path or a command from an untrusted party.
 | Flag | Where | Behaviour |
 | --- | --- | --- |
 | `--identity` | `agent.py:1503` | prints the identity fingerprint, no network, no file writes |
-| `--health` | `agent.py:1473` `run_health_cli` | probes configured providers; exit 0 verified, 1 failed, 3 not verified; prints no credential |
+| `--health` | `agent.py:1548` `run_health_cli` | probes configured providers and declared tools; exit 0 verified, 1 failed, 3 not verified; prints no credential |
 | default | `agent.py:1442` `main` | `_require_keys()` then the registry gate; a broken registry exits 2 without touching the relay |
 
 No CLI flag takes a path or a command from an untrusted party. `--role` selects

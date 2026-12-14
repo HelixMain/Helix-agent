@@ -370,6 +370,9 @@ class ToolRegistry:
             try:
                 runtime.require_approval(name, args, approval_token, secret=secret)
             except runtime.ApprovalRequired as exc:
+                # Record the refusal in the approval log too, so "a token was
+                # presented and rejected" is visible next to approved calls.
+                runtime.audit_approval(name, args, False, exc.reason)
                 return _refuse(name, f"approval-{exc.reason}", source=tool.source,
                                args=args, path=receipts)
             runtime.audit_approval(name, args, True, "ok")

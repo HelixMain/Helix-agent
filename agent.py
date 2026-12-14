@@ -264,6 +264,60 @@ def memory_namespace_for(card_id: str) -> str:
     return f"card/{card_id}"
 
 
+class MemoryNamespaceError(RuntimeError):
+    """A namespace or slug segment that would address another partition."""
+
+    code = "memory-namespace-refused"
+
+
+_FORBIDDEN_SEGMENTS = frozenset({".", "..", ""})
+
+
+def _memory_segment(value, what: str = "segment") -> str:
+    """One slug segment, refused rather than folded when it could escape.
+
+    minipae would fold ``..`` or a ``/`` into a dash, which silently
+    *changes* the address instead of refusing it. Refusing here keeps a
+    hostile or mistyped value from resolving into another tenant's prefix.
+    """
+    text = str(value or "")
+    if (text in _FORBIDDEN_SEGMENTS or "/" in text or "\\" in text
+            or any(ord(ch) < 32 for ch in text)
+            or len(text.encode("utf-8")) > 64):
+        raise MemoryNamespaceError("unsafe %s" % what)
+    return text
+
+
+def memory_namespace_parts() -> list[str]:
+    """Validated segments of the resolved memory namespace.
+
+    The namespace is a boundary: a private scope may not name the public
+    prefix, and no segment may be absolute, ``.``/``..``, empty or carry a
+    separator. The env escape hatch is checked like any other source.
+    """
+    namespace = _MEMORY_NAMESPACE_ENV or MEMORY_NAMESPACE
+    if namespace.startswith("mem/") or namespace.startswith("/"):
+        raise MemoryNamespaceError("namespace must be relative and carry no mem/")
+    parts = [_memory_segment(part, "namespace segment")
+             for part in str(namespace).split("/")]
+    if MEMORY_SCOPE != "public" and parts[0] == "public":
+        raise MemoryNamespaceError("private scope cannot address the public namespace")
+    return parts
+
+
+def _memory_refusal(exc: MemoryNamespaceError) -> None:
+    """Record a refused memory operation (never the value or the slug)."""
+    runtime.append_receipt({
+        "v": 1,
+        "receipt": "memory",
+        "decision": "refused",
+        "reason": exc.code,
+        "detail": str(exc)[:160],
+    })
+    log.error("MEMORY REFUSED reason=%s", exc.code)
+
+
+
 def _derive_card_id(card: dict | None = None) -> str:
     env_id = os.environ.get("HELIX_CARD_ID", "").strip()
     if env_id:
@@ -400,12 +454,20 @@ def _get_memory_client():
 
 def conversation_slug(sender_pubkey: str) -> str:
     # Contract form via segments: mem/<namespace>/conversations/<sender>.
-    # The namespace is the resolved MEMORY_NAMESPACE (registry memory
-    # section, else the contract card namespace), split into segments so a
-    # slashed value is never flattened to mem/card-<id>/....
-    namespace = _MEMORY_NAMESPACE_ENV or MEMORY_NAMESPACE
-    segments = [part for part in namespace.split("/") if part]
-    return minipae.build_slug(*segments, "conversations", sender_pubkey)
+    # The whole namespace is validated at use (not only at config load): a
+    # private scope may not reach the public prefix, and a sender or
+    # namespace segment carrying a separator or `..` is refused instead of
+    # being folded into a different tenant's address.
+    return minipae.build_slug(*memory_namespace_parts(), "conversations",
+                              _memory_segment(sender_pubkey, "sender"))
+
+
+def _conversation_label(sender_pubkey: str) -> str:
+    """Slug for a receipt, or a plain marker when the namespace was refused."""
+    try:
+        return conversation_slug(sender_pubkey)
+    except MemoryNamespaceError:
+        return "refused"
 
 
 def _load_persisted_turns(sender_pubkey: str) -> list[dict]:
@@ -452,7 +514,13 @@ def _save_persisted_turns(sender_pubkey: str, turns: list[dict]) -> bool:
 
 
 def get_context(sender_pubkey: str) -> list[dict]:
-    slug = conversation_slug(sender_pubkey)
+    try:
+        slug = conversation_slug(sender_pubkey)
+    except MemoryNamespaceError as exc:
+        # The memory read is refused, not silently retargeted; the chat can
+        # still answer from the in-process cache.
+        _memory_refusal(exc)
+        return list(conversations[sender_pubkey])[-CONTEXT_TURNS:]
     if MEMORY_ENABLED:
         persisted = _load_persisted_turns(sender_pubkey)
         if persisted:
@@ -483,11 +551,17 @@ def get_context(sender_pubkey: str) -> list[dict]:
 def store_turn(sender_pubkey: str, role: str, content: str):
     turn = {"role": role, "content": content}
     conversations[sender_pubkey].append(turn)
+    try:
+        slug = conversation_slug(sender_pubkey)
+    except MemoryNamespaceError as exc:
+        # Keep the RAM turn, refuse both durable writes: a refused address
+        # must not become a journal or minipae write somewhere else.
+        _memory_refusal(exc)
+        return
     # Local durable journal first: this copy survives restarts even when
     # minipae is unavailable, and keeps turn order for replay.
     if HISTORY_ENABLED:
-        runtime.history_append(conversation_slug(sender_pubkey), role, content,
-                               path=HISTORY_PATH or None)
+        runtime.history_append(slug, role, content, path=HISTORY_PATH or None)
     if not MEMORY_ENABLED:
         return
     persisted = _load_persisted_turns(sender_pubkey)
@@ -1264,7 +1338,7 @@ async def handle_event(ws, event: dict):
         budget = runtime.TaskBudget(
             runtime.short_id(event.get("id") or ""),
             "nostr-dm",
-            conversation=conversation_slug(real_sender),
+            conversation=_conversation_label(real_sender),
             max_seconds=runtime.task_max_seconds(),
             max_steps=runtime.task_max_steps(),
             identity_hash=identity_hash(),
@@ -1471,12 +1545,16 @@ async def main():
 
 
 def run_health_cli(argv: list[str]) -> int:
-    """``--health``: probe configured providers through the same call policy.
+    """``--health``: probe providers and declared tools in one report.
 
-    Prints a summary that separates "nothing failed" from "everything was
-    checked", and exits 0 verified, 1 failed, 3 not verified.
+    The provider section goes through the same call policy the model uses;
+    the tool section probes declarations without ever executing a tool. The
+    summary keeps "nothing failed" (``ok``) apart from "everything was
+    checked" (``complete``), across both sections, and exits 0 verified,
+    1 failed, 3 not verified.
     """
     import provider_health
+    import tool_health
     roles = None
     if "--role" in argv:
         index = argv.index("--role")
@@ -1488,8 +1566,18 @@ def run_health_cli(argv: list[str]) -> int:
     try:
         report = provider_health.run(roles=roles)
     except config_registry.RegistryError as exc:
+        # The provider side is unusable, but that is no reason to leave the
+        # tool side unreported: one command still says what it could check.
         print("health: %s" % exc, file=sys.stderr)
-        return 1
+        code = getattr(exc, "code", "config-error")
+        report = {
+            "results": [{"role": "-", "model": None, "status": provider_health.FAIL,
+                         "code": code, "detail": str(exc), "http_status": None}],
+            "counts": {provider_health.OK: 0, provider_health.FAIL: 1,
+                       provider_health.SKIP: 0},
+            "ok": False, "complete": False, "checked": 1, "skipped": 0,
+        }
+    report = provider_health.with_tools(report, tool_health.run())
     if "--json" in argv:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

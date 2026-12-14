@@ -70,6 +70,29 @@ SLOT_KEYS = frozenset({"adapter", "kind", "base_url", "model", "tier", "tiers",
                        "timeout_sec", "health"})
 HEALTH_KEYS = frozenset({"path", "method", "expect_status", "auth"})
 MEMORY_KEYS = frozenset({"scope", "namespace", "retention", "adapter"})
+
+
+def _check_namespace_segments(namespace: str) -> None:
+    """Refuse a namespace that could address another partition.
+
+    A namespace is a boundary, so `..`, an empty segment (``a//b``), a
+    backslash or an absolute path is a configuration error, not something
+    to fold into a nearby address. Case is allowed: the engram layer folds
+    it, and this check is about shape, not style.
+
+    The 64-byte segment limit matches the one the runtime applies at use, so
+    a document that loads is a document that can actually address memory. A
+    longer limit here would load a namespace that every call then refuses.
+    """
+    if namespace.startswith("/"):
+        raise RegistryInvalid("memory.namespace must be relative")
+    for part in namespace.split("/"):
+        if (not part or part in (".", "..") or "\\" in part
+                or any(ord(ch) < 32 for ch in part)
+                or len(part.encode("utf-8")) > 64):
+            raise RegistryInvalid(
+                "memory.namespace has an unsafe segment (traversal or separator)")
+
 SUBSCRIPTION_KEYS = frozenset({"id", "label", "price_usd", "credential_ref",
                                "enabled"})
 RETENTION_RE = re.compile(r"^(keep|session|ttl:[1-9][0-9]*[smhd])$")
@@ -646,6 +669,7 @@ class Registry:
                 raise MemoryScopeConflict(
                     "memory.scope is private but namespace %r names the public scope"
                     % namespace)
+        _check_namespace_segments(namespace)
         retention = settings.get("retention_turns", DEFAULT_RETENTION_TURNS)
         if not isinstance(retention, int) or isinstance(retention, bool) or retention < 1:
             raise RegistryInvalid("memory.retention_turns must be a positive integer")

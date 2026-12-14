@@ -170,6 +170,21 @@ async def health_report(*, registry=None, roles=None, request=None,
     }
 
 
+def with_tools(model_report: dict, tool_report: dict) -> dict:
+    """One report for one command: model health and tool health together.
+
+    The model section keeps its documented keys (``results``, ``counts``,
+    ``checked``, ``skipped``) so existing consumers still read it; the tool
+    section rides under ``tools``. The top-level ``ok`` and ``complete`` are
+    the AND of both, so a healthy model can never hide a broken toolbelt.
+    """
+    combined = dict(model_report)
+    combined["tools"] = tool_report
+    combined["ok"] = bool(model_report["ok"] and tool_report["ok"])
+    combined["complete"] = bool(model_report["complete"] and tool_report["complete"])
+    return combined
+
+
 def exit_code(report: dict) -> int:
     """0 verified, 1 something failed, 3 nothing failed but not verified."""
     if not report["ok"]:
@@ -188,14 +203,31 @@ def render(report: dict) -> str:
             label, result.get("role") or "-", result.get("model") or "-",
             detail, " (%s)" % code if code else ""))
     counts = report["counts"]
-    lines.append("ok=%d fail=%d skip=%d" % (counts[OK], counts[FAIL], counts[SKIP]))
-    if report["ok"]:
-        lines.append("nothing failed" + ("; every slot was checked"
-                                         if report["complete"]
-                                         else "; NOT verified (%d slot(s) skipped)"
-                                         % report["skipped"]))
+    tools = report.get("tools")
+    if tools is not None:
+        import tool_health
+        lines.append(tool_health.render(tools))
+        tool_counts = tools["counts"]
+        lines.append("providers: ok=%d fail=%d skip=%d; tools: ok=%d fail=%d skip=%d"
+                     % (counts[OK], counts[FAIL], counts[SKIP],
+                        tool_counts[OK], tool_counts[FAIL], tool_counts[SKIP]))
     else:
-        lines.append("FAILED: %d slot(s) did not answer" % counts[FAIL])
+        lines.append("ok=%d fail=%d skip=%d" % (counts[OK], counts[FAIL], counts[SKIP]))
+    if report["ok"]:
+        skipped = []
+        if report["skipped"]:
+            skipped.append("%d provider slot(s)" % report["skipped"])
+        if tools is not None and tools["skipped"]:
+            skipped.append("%d tool(s)" % tools["skipped"])
+        lines.append("nothing failed" + ("; every slot and tool was checked"
+                                         if report["complete"]
+                                         else "; NOT verified (%s skipped)"
+                                         % " and ".join(skipped)))
+    else:
+        failed = ["%d provider slot(s)" % counts[FAIL]]
+        if tools is not None and tools["counts"][FAIL]:
+            failed.append("%d tool(s)" % tools["counts"][FAIL])
+        lines.append("FAILED: %s did not answer" % " and ".join(failed))
     return "\n".join(lines)
 
 

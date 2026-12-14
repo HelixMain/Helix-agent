@@ -532,6 +532,29 @@ actually contacted), and the text form prints `NOT verified` whenever a slot
 was skipped. Exit codes: `0` verified, `1` something failed, `3` nothing
 failed but not verified.
 
+### Tool health (same command)
+
+`tool_health.py` adds the tool side to the same report, under `tools`:
+
+- every declared tool is probed once (`builtin` from its declaration, `mcp`
+  from one `initialize` + `tools/list` per server);
+- `status` is `ok`, `fail` or `skip`. A skip is never a pass: a tool outside
+  the allow-list, a missing allow-list, or an unresolved credential reference
+  is `skip` with the reason named;
+- a tool with no usable `inputSchema`, a server that does not advertise a
+  declared tool, an unreachable server, a wrong content type, a malformed
+  event or a timeout is `fail` with its code (`no-schema`, `not-advertised`,
+  `mcp-unreachable`, `mcp-content-type`, `mcp-malformed-event`, `mcp-timeout`);
+- a probe never executes a tool, so it needs no approval token and writes no
+  tool receipt. Readiness is a claim about the declaration and the
+  connection, not about whether a consequential call would be approved;
+- a tool a server advertises but this runtime does not declare is not
+  reported at all: calling it would be `not-registered`, so listing it as
+  ready would overstate the gated surface.
+
+The top-level `ok` and `complete` are the AND of both sides, so a healthy
+model cannot hide a broken toolbelt.
+
 ### Capability checks (reply side)
 
 Selection skips a candidate whose declared `capabilities` exclude what was
