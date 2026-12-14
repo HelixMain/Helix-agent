@@ -64,6 +64,7 @@ REFUSAL_REASONS = frozenset({
     "not-registered", "missing-allowlist", "not-allowed", "no-transport",
     "no-schema", "unsupported-schema", "invalid-arguments", "no-handler",
     "replay-refused", "mcp-auth-unresolved",
+    "rate-limited-sender", "abuse-detected", "rate-limit-config-invalid",
 })
 
 #: Transport faults may be retried because the request provably did not
@@ -402,7 +403,8 @@ class ToolRegistry:
                 mcp_call=None, receipts: str | Path | None = None,
                 timeout: float = 20.0, task_id: str | None = None,
                 call_id: str = "", attempt: int = 1,
-                history_dir: str | Path | None = None) -> tuple[bool, object]:
+                history_dir: str | Path | None = None,
+                sender_id: str = "") -> tuple[bool, object]:
         """Run one declared, allow-listed tool; record the attempt.
 
         Returns ``(ok, result|reason)``. With a ``task_id`` the attempt is
@@ -413,6 +415,17 @@ class ToolRegistry:
         name = (tool_name or "").strip()
         args = args if isinstance(args, dict) else {}
         tool = self.tools.get(name)
+        if sender_id:
+            # Rate gate first: no approval token spent, no handler run.
+            import rate_limit
+            allowed_rc, code = rate_limit.check("tool", sender_id)
+            if not allowed_rc:
+                ok, payload = _refuse(
+                    name, code, source=(tool.source if tool else ""),
+                    args=args, path=receipts)
+                self._record_task(task_id, name, ok, payload, tool, args,
+                                  call_id, attempt, history_dir)
+                return ok, payload
         if task_id and call_id and tool_history.was_granted(
                 task_id, call_id,
                 path=(tool_history.path_for(task_id, directory=history_dir)

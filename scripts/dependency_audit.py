@@ -68,7 +68,7 @@ LOCAL_MODULES = {
     "agent", "agent_messaging", "config_registry", "helix_runtime", "lifecycle",
     "param_validate", "provider_health", "provider_select", "toolbelt",
     "tool_health", "tool_history", "acp_adapter", "messaging", "scripts",
-    "alerts", "sandbox",
+    "alerts", "sandbox", "rate_limit",
 }
 
 

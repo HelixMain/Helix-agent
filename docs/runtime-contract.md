@@ -729,3 +729,52 @@ opt-in live test is *skipped* (`HELIX_LIVE_RELAY` unset), never counted ok.
 relays (`wss://nos.lol`, `wss://relay.primal.net`), provider APIs, and
 minipae memory relays when configured. The suite itself binds loopback
 sockets in MCP/sandbox tests.
+
+## Rate limiting and abuse detection (§13)
+
+`rate_limit.py` enforces per-identity quotas before any model call,
+approval-token spend, or tool handler runs — on the authenticated Nostr
+DM and call-signal doors, on ACP `session/prompt` (identity = session id,
+the only identity ACP carries), and on tool calls made from the agent
+loop (identity = the budget's conversation label). Direct
+`toolbelt.execute()` calls without a `sender_id` have no identity to
+charge and are not limited by this gate.
+
+Limits live in the registry `HELIX_CONFIG` under `rate_limits`, are
+re-read on every check through the registry cache (reload without
+restart), and are validated at load: a malformed section is refused as
+`rate-limit-config-invalid`, never silently defaulted. A missing
+registry file uses the defaults below — those are this runtime's
+documented defaults, not a user policy.
+
+| Key | Default |
+| --- | --- |
+| `inbound_per_minute` | 60 |
+| `tool_per_minute` | 120 |
+| `window_seconds` | 60 |
+| `abuse_threshold` | 10 refusals in-window → `abuse-detected` |
+| `max_identities` | 1024 (least-recently-seen evicted) |
+
+Refusals are named codes — `rate-limited-sender`, `abuse-detected`,
+`rate-limit-config-invalid` — that write a receipt (subject hash and
+count only; never DM/ACP body text), bump a counter, and emit a
+structured alert-sink event. A refused DM gets no reply (no
+amplification), a refused ACP prompt gets JSON-RPC error `-32029`, and
+a refused tool call never reaches its handler or spends a token.
+
+### Honest limits
+
+- **In-process only.** Counters live in memory; a restart resets them
+  and multiple processes each keep their own buckets. This is not a
+  distributed or network-level defence.
+- **After authentication.** The DM/call-signal doors charge an identity
+  only once a signature/seal has verified (an unauthenticated flood is
+  bounded by the existing dedup buckets and relay backpressure, not by
+  this limiter). ACP charges the session id, so minting fresh sessions
+  is a separate, cheaper resource than prompts.
+- **No IP/connection limiting.** A sender rotating pubkeys starts fresh
+  buckets up to `max_identities`; eviction bounds memory but a
+  determined rotator is not stopped at the network edge — that belongs
+  to the relay/host, not this runtime.
+- **No persistence of strikes.** Abuse escalation decays with the
+  window; there is no long-term reputation store.

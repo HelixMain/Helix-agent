@@ -63,7 +63,7 @@ KNOWN_ROLES = ("llm", "image", "video", "jingle", "speech_tts", "speech_stt",
 # The jobs this runtime can actually run. Local, never in the shared schema.
 SERVED_JOB_ROLES = frozenset({"llm"})
 CANONICAL_TOP_KEYS = frozenset({"schema", "tenant", "providers", "scopes",
-                                "subscriptions", "memory"})
+                                "subscriptions", "memory", "rate_limits"})
 SLOT_KEYS = frozenset({"adapter", "kind", "base_url", "model", "tier", "tiers",
                        "fallback", "credential_ref", "relays", "bridge",
                        "enabled", "capabilities", "max_output_tokens",
@@ -293,6 +293,7 @@ class Registry:
             raise RegistryInvalid("unsupported registry version %r" % (version,))
         self._flat = {key: value for key, value in data.items()
                       if key not in LAYER_KEYS}
+        self.rate_limits()  # validated on read, refused if malformed
         if self.canonical:
             # Canonical ``scopes`` are per-aspect role overrides, not this
             # runtime's role layer; there is nothing to select here.
@@ -388,6 +389,26 @@ class Registry:
             raise ModelNotConfigured("%s needs a model (or a tier that names one)"
                                      % slot["where"])
         return slot
+
+    def rate_limits(self) -> dict:
+        """Validated ``rate_limits`` from the layered view (defaults if absent).
+
+        An invalid section is a named refusal (``rate-limit-config-invalid``),
+        never a silent fall-back to defaults: the door that reads this is
+        the abuse gate itself. See rate_limit.py.
+        """
+        import rate_limit
+        merged = {}
+        for layer in LAYER_KEYS:
+            value = self.data.get(layer)
+            if isinstance(value, dict):
+                merged = _deep_merge(merged, value)
+        merged = _deep_merge(merged, self._flat)
+        try:
+            return rate_limit.validate_limits(merged.get("rate_limits"))
+        except rate_limit.RateLimitConfigError as exc:
+            raise RegistryInvalid(str(exc),
+                                  code=rate_limit.CODE_CONFIG) from exc
 
     def subscriptions(self) -> list:
         """The tenant's subscriptions, validated and carried.

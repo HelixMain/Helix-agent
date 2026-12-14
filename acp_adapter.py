@@ -23,6 +23,7 @@ import time
 
 import agent
 import config_registry
+import rate_limit
 import helix_runtime as runtime
 import lifecycle
 
@@ -40,6 +41,7 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 AUTH_REQUIRED = -32000
 RESOURCE_NOT_FOUND = -32002
+RATE_LIMITED = -32029
 
 
 def _identity_ok() -> bool:
@@ -271,6 +273,12 @@ class AcpServer:
         text, err = self._extract_prompt_text(params)
         if err:
             await self._respond_error(req_id, INVALID_PARAMS, err)
+            return
+        allowed_rc, code = rate_limit.check("inbound", session_id)
+        if not allowed_rc:
+            await self._respond_error(req_id, RATE_LIMITED,
+                                      "%s: prompt refused before any model call" % code,
+                                      {"code": code})
             return
         # Clear synchronously at dispatch: a session/cancel for this prompt
         # can only be processed after this point in the read loop, so a

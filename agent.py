@@ -27,6 +27,7 @@ import agent_messaging as messaging
 import config_registry
 import provider_select
 import lifecycle
+import rate_limit
 import toolbelt
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -815,6 +816,7 @@ async def run_agent_turn(messages: list[dict], *, budget=None, llm=None,
                 registry, name, args, approval_token=tokens.get(name),
                 secret=SK_BYTES, handlers=handlers, receipts=receipts,
                 task_id=(budget.task_id if budget is not None else None),
+                sender_id=(budget.conversation if budget is not None else ""),
                 call_id=call_id)
             body = ({"ok": True, "result": payload} if ok
                     else {"ok": False, "refused": payload})
@@ -1291,6 +1293,10 @@ async def handle_event(ws, event: dict):
             return
         # Verified above: only now may this id enter the persisted guard.
         _mark_event_authenticated(event.get("id") or "")
+        allowed_rc, code = rate_limit.check("inbound", sender or "")
+        if not allowed_rc:
+            log.warning("Call-signal rate-limited reason=%s", code)
+            return
         reply_text = handle_call_signal(sender, signal)
         record_call_signal_task(sender, event)
         try:
@@ -1319,6 +1325,11 @@ async def handle_event(ws, event: dict):
     # Authenticated (signature for kind 4, seal for a gift-wrap): the id may
     # now join the replay guard that matters.
     _mark_event_authenticated(event.get("id") or "")
+    allowed_rc, code = rate_limit.check("inbound", real_sender or "")
+    if not allowed_rc:
+        # Refused before any model call, handler or reply: no amplification.
+        log.warning("DM rate-limited reason=%s", code)
+        return
 
     # Never log DM bodies: sender prefix and length only.
     log.info("Decrypted DM from %s... (%d chars)", (real_sender or "?")[:12], len(plaintext))
