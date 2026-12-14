@@ -26,6 +26,7 @@ import helix_runtime as runtime
 import agent_messaging as messaging
 import config_registry
 import lifecycle
+import toolbelt
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
@@ -506,13 +507,14 @@ def is_agent_voice_active() -> bool:
 
 
 # ── LLM call ─────────────────────────────────────────────────────────────────
-async def call_llm(messages: list[dict]) -> str:
-    """One model turn through the registry-selected provider.
+async def chat_completion(messages: list[dict], *,
+                          tools: list[dict] | None = None) -> dict:
+    """One raw model request through the registry-selected provider.
 
-    Configuration failures raise config_registry.RegistryError by name and
-    never fall back to a hardcoded provider, so a broken registry refuses
-    instead of silently calling something else. Only transport failures
-    degrade to the soft retry line.
+    Returns ``{content, tool_calls, finish_reason, model, provider}``. A
+    configuration failure raises ``config_registry.RegistryError`` by name
+    (never a fallback provider); a transport failure degrades to the soft
+    retry line, as before.
     """
     config = config_registry.model_config()
     key = config_registry.resolve_credential(config["credential_ref"])
@@ -521,6 +523,9 @@ async def call_llm(messages: list[dict]) -> str:
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
         "max_tokens": config["limits"]["max_output_tokens"],
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     try:
         async with httpx.AsyncClient(timeout=config["limits"]["timeout_sec"]) as client:
             resp = await client.post(
@@ -532,11 +537,124 @@ async def call_llm(messages: list[dict]) -> str:
                 json=payload,
             )
             resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"].strip()
+            data = resp.json()
     except Exception as exc:
         log.error("LLM call failed provider=%s model=%s: %s",
                   config["provider_id"], config["model"], type(exc).__name__)
-        return "I'm thinking... try again shortly."
+        return {"content": "I'm thinking... try again shortly.", "tool_calls": [],
+                "finish_reason": "error", "model": config["model"],
+                "provider": config["provider_id"]}
+    choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    calls = message.get("tool_calls")
+    return {
+        "content": str(message.get("content") or ""),
+        "tool_calls": calls if isinstance(calls, list) else [],
+        "finish_reason": choice.get("finish_reason", ""),
+        "model": config["model"],
+        "provider": config["provider_id"],
+    }
+
+
+async def call_llm(messages: list[dict]) -> str:
+    """Plain text turn (no tools); kept for callers that only want text."""
+    return (await chat_completion(messages))["content"]
+
+
+# ── Model tool-call loop ────────────────────────────────────────────────────
+def approval_tokens() -> dict:
+    """Owner-issued tool approvals: ``{tool_name: token}`` on disk.
+
+    Tokens are minted by ``approve_action`` outside the model loop; this
+    reads the inbox (default ``<state dir>/approvals.json``) so a
+    consequential tool can only run with an approval the owner issued for
+    exactly its action and arguments.
+    """
+    path = Path(os.environ.get("HELIX_APPROVALS_FILE")
+                or runtime.state_dir() / "approvals.json")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, str) and v}
+
+
+def parse_tool_call(call: dict) -> tuple[str, dict, str]:
+    """(name, arguments, call_id) from an OpenAI-style tool call."""
+    call = call if isinstance(call, dict) else {}
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(function.get("name") or "")
+    raw = function.get("arguments")
+    if isinstance(raw, dict):
+        args = raw
+    else:
+        try:
+            args = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            args = {}
+    return name, (args if isinstance(args, dict) else {}), str(call.get("id") or "")
+
+
+async def run_agent_turn(messages: list[dict], *, budget=None, llm=None,
+                         registry=None, tools: list[dict] | None = None,
+                         handlers: dict | None = None, receipts=None) -> str:
+    """One task turn, with a bounded tool-call loop.
+
+    A model reply may carry tool calls. Each call goes through the declared
+    tool registry — deny-by-default, allow-list, approval gate, receipt —
+    and its result (or named refusal) is fed back as the next turn. The
+    loop is bounded twice: every model call and every tool call spends one
+    step from ``budget`` (HELIX_TASK_MAX_STEPS), and a provider that keeps
+    asking for tools simply runs out of steps. Refusals are recorded, not
+    executed, and the model is told what was refused so it can answer.
+
+    ``llm`` lets a caller inject a plain text caller (ACP tests, voice);
+    injected callers return text and therefore never enter the tool loop.
+    """
+    if registry is None:
+        registry = toolbelt.load_registry()
+    if tools is None:
+        tools = registry.tool_specs()
+    tokens = approval_tokens()
+    history = [dict(message) for message in messages]
+
+    while True:
+        if budget is not None:
+            budget.step("model")
+        if llm is not None:
+            reply = await llm(history)
+            result = ({"content": reply, "tool_calls": []} if isinstance(reply, str)
+                      else (reply if isinstance(reply, dict) else {}))
+        elif not tools:
+            # Nothing declared to offer: a plain text turn, and the one seam
+            # a caller may replace (agent.call_llm) stays authoritative.
+            result = {"content": await call_llm(history), "tool_calls": []}
+        else:
+            result = await chat_completion(history, tools=tools)
+        calls = result.get("tool_calls") or []
+        if not calls:
+            return result.get("content") or ""
+        # Keep the assistant turn that asked for the tools, as the provider
+        # expects when the tool results are sent back.
+        history.append({"role": "assistant", "content": result.get("content") or "",
+                        "tool_calls": calls})
+        for call in calls:
+            name, args, call_id = parse_tool_call(call)
+            if budget is not None:
+                budget.step("tool")
+            ok, payload = registry.execute(
+                name, args, approval_token=tokens.get(name), secret=SK_BYTES,
+                handlers=handlers, receipts=receipts)
+            body = ({"ok": True, "result": payload} if ok
+                    else {"ok": False, "refused": payload})
+            history.append({
+                "role": "tool",
+                "tool_call_id": call_id or "call_unknown",
+                "name": name,
+                "content": json.dumps(body, ensure_ascii=False, default=str)[:4000],
+            })
 
 
 # ── NIP-04 decryption (pure Python, no extra deps) ───────────────────────────
@@ -740,11 +858,11 @@ async def handle_agent_message(sender_pubkey: str, message: dict, event: dict) -
     )
     history = HISTORY_PATH or None
     try:
-        budget.step("model")
         messaging.record_turn(conversation, "user", message["text"], path=history)
         messages = messaging.conversation_context(
             conversation, path=history, limit=CONTEXT_TURNS)
-        reply = await asyncio.wait_for(call_llm(messages), timeout=budget.remaining())
+        reply = await asyncio.wait_for(
+            run_agent_turn(messages, budget=budget), timeout=budget.remaining())
         messaging.record_turn(conversation, "assistant", reply, path=history)
     except asyncio.TimeoutError:
         budget.finish("time_cap", "model call exceeded task time limit")
@@ -1023,10 +1141,10 @@ async def handle_event(ws, event: dict):
             identity_hash=identity_hash(),
         )
         try:
-            budget.step("model")
             store_turn(real_sender, "user", plaintext)
             reply_text = await asyncio.wait_for(
-                call_llm(get_context(real_sender)), timeout=budget.remaining())
+                run_agent_turn(get_context(real_sender), budget=budget),
+                timeout=budget.remaining())
             store_turn(real_sender, "assistant", reply_text)
         except asyncio.TimeoutError:
             budget.finish("time_cap", "model call exceeded task time limit")

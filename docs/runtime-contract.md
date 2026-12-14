@@ -67,6 +67,7 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_LIFECYCLE_PATH` | `<state dir>/lifecycle.jsonl` | Append-only lifecycle event log (owner-only) a supervisor reads as a file. |
 | `HELIX_LIFECYCLE_MAX_EVENTS` | `2000` | Events kept; older ones are dropped on compaction. |
 | `HELIX_CONFIG` | `<state dir>/registry.json` | Provider registry document: role, providers, model, limits, memory scope/retention. Re-read when the file changes. |
+| `HELIX_APPROVALS_FILE` | `<state dir>/approvals.json` | Owner-issued tool approvals `{tool_name: token}` for the model tool-call loop. Write it mode 0600; tokens come from `agent.approve_action`. |
 
 Model/provider and memory settings are **not** code constants any more:
 they come from the provider registry document read via `HELIX_CONFIG`
@@ -273,16 +274,38 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
   `TOOL REFUSED tool=… reason=…` at ERROR.
 - A skill whose listed tools are not declared is recorded with
   `invalid: "unknown-tool:<names>"` and grants nothing.
-- MCP tools are named `<server>.<tool>` and run over a real stdio session
-  (JSON-RPC 2.0, `initialize` / `notifications/initialized` /
-  `tools/call`, MCP revision `2024-11-05`) started from the declared
-  command. `initialize` / `tools/list` / `tools/call` only: sampling,
-  resources, prompts and non-stdio transports are not implemented, and a
-  declared non-stdio transport is reported in `registry.problems` for a
-  future tranche.
+- MCP tools are named `<server>.<tool>` and run over the transport the
+  server declares: `"transport": "stdio"` with `command`, or
+  `"transport": "http"` with `url`. Both speak JSON-RPC 2.0
+  `initialize` / `notifications/initialized` / `tools/list` /
+  `tools/call` (MCP revision `2024-11-05`); only those calls are
+  implemented (no sampling, resources or prompts).
+- The HTTP transport accepts an `application/json` reply or a
+  `text/event-stream` whose `data:` frames carry the JSON-RPC message.
+  Credentials come from `auth_ref` (`{"kind": "env"|"file", ...}`), never
+  inline; a declared `timeout_sec` bounds each request.
+- Transport failures are named refusals with a receipt, never an empty
+  result: `mcp-unreachable`, `mcp-timeout`, `mcp-content-type`,
+  `mcp-malformed-event`, `mcp-http-status`, `mcp-unknown-reply`,
+  `mcp-auth-unresolved`, plus the declared-config problems
+  `mcp-http-without-url:<server>` and `unsupported-mcp-transport:<server>`.
+- An HTTP server declared without a `url` is a config problem and calls
+  refuse `no-transport`; stdio behaviour is unchanged.
 - Consequential tools are those in `CONSEQUENTIAL_ACTIONS` or declared
   `"consequential": true`; they need an approval token from
   `agent.approve_action`, exactly like outbound actions.
+- The model path can call tools: one turn loop (`agent.run_agent_turn`)
+  posts the allow-listed tools as OpenAI-style function specs, executes
+  each returned tool call through this same registry (allow-list,
+  approval gate, receipt), appends the result or named refusal as a
+  `role: "tool"` message, and asks again. Only allow-listed tools are
+  advertised, so the model is never offered a capability the gatekeeper
+  would refuse; an undeclared call is refused with a receipt
+  (`not-registered`) and the model is told, not silently executed.
+- Both the model call and each tool call spend one step from the task
+  budget, so `HELIX_TASK_MAX_STEPS` bounds a runaway tool loop; approval
+  tokens for the loop come from `HELIX_APPROVALS_FILE` (owner-issued,
+  single use), and the task receipt still records how the turn stopped.
 
 ## Lifecycle events
 

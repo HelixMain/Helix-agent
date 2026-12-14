@@ -365,8 +365,6 @@ class AcpServer:
                     identity_hash=agent.identity_hash(),
                 )
                 try:
-                    budget.step("model")
-                    session.steps_used = budget.steps_used
                     # Persist the user turn and a "running" marker before the
                     # model call, so a process killed mid-task can be resumed
                     # from disk with the same context (ACP session/load).
@@ -377,8 +375,13 @@ class AcpServer:
                     session.persist()
                     messages = [{"role": t["role"], "content": t["content"]}
                                 for t in session.context]
+                    # The real door gets the same tool-call loop as messaging;
+                    # an injected caller (tests, voice) is a plain text turn.
+                    llm = None if self.llm_caller is agent.call_llm else self.llm_caller
                     reply = await asyncio.wait_for(
-                        self.llm_caller(messages), timeout=budget.remaining())
+                        agent.run_agent_turn(messages, budget=budget, llm=llm),
+                        timeout=budget.remaining())
+                    session.steps_used = budget.steps_used
                 except asyncio.TimeoutError:
                     budget.finish("time_cap", "model call exceeded task time limit")
                     session.status = "active"
@@ -387,6 +390,7 @@ class AcpServer:
                     return
                 except runtime.CapExceeded as exc:
                     budget.finish_from_error(exc)
+                    session.steps_used = budget.steps_used
                     session.status = "active"
                     session.persist()
                     await self._cap_stop(session, req_id, agent.cap_reply(exc.cap, budget))
@@ -394,6 +398,7 @@ class AcpServer:
                 except config_registry.RegistryError as exc:
                     # Same named refusal as the DM door, same fingerprint.
                     budget.finish("config_error", exc.code)
+                    session.steps_used = budget.steps_used
                     session.status = "active"
                     session.persist()
                     await self._cap_stop(session, req_id,

@@ -36,9 +36,13 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+import config_registry
 import helix_runtime as runtime
 
 log = logging.getLogger("helix-agent")
@@ -161,12 +165,16 @@ class ToolRegistry:
                     if isinstance(entry.get("command"), list) else [],
                     "url": str(entry.get("url", "") or ""),
                     "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
+                    # Credentials are referenced, never inline: {"kind":"env"|"file", ...}.
+                    "auth_ref": entry.get("auth_ref") if isinstance(entry.get("auth_ref"), dict) else None,
+                    "timeout_sec": entry.get("timeout_sec", 20),
                 }
-                if server["transport"] != "stdio":
-                    # http/sse transports are not implemented; declare it
-                    # honestly instead of silently pretending a call works.
+                if server["transport"] not in MCP_TRANSPORTS:
                     self.problems.append(f"unsupported-mcp-transport:{server['name']}")
-                self.mcp_servers.append({k: v for k, v in server.items() if k != "env"})
+                elif server["transport"] == "http" and not server["url"]:
+                    self.problems.append(f"mcp-http-without-url:{server['name']}")
+                self.mcp_servers.append({k: v for k, v in server.items()
+                                         if k not in ("env", "auth_ref")})
                 tools = entry.get("tools")
                 if not isinstance(tools, list):
                     continue
@@ -214,6 +222,32 @@ class ToolRegistry:
     def list_mcp_servers(self) -> list[dict]:
         return [dict(server) for server in self.mcp_servers]
 
+    def tool_specs(self) -> list[dict]:
+        """OpenAI-style function specs for the tools this agent may run.
+
+        Only allow-listed, declared tools are offered to the model, so the
+        prompt cannot advertise a capability the gatekeeper would refuse
+        for a missing list. With no allow-list the list is empty.
+        """
+        allow = self.allowed()
+        if allow is None:
+            return []
+        specs = []
+        for name in allow:
+            tool = self.tools.get(name)
+            if tool is None:
+                continue
+            specs.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": tool.description or ("%s tool" % tool.source),
+                    "parameters": {"type": "object", "properties": {},
+                                   "additionalProperties": True},
+                },
+            })
+        return specs
+
     def allowed(self) -> list[str] | None:
         """Effective allow-list: env override, else config, else None."""
         override = allowlist_override()
@@ -249,14 +283,28 @@ class ToolRegistry:
             runtime.audit_approval(name, args, True, "ok")
 
         if tool.kind == "mcp":
+            transport = tool.server.get("transport", "stdio")
             if mcp_call is None:
-                if not tool.server.get("command"):
+                if transport == "http" and tool.server.get("url"):
+                    # The declared per-server timeout wins over the default.
+                    http_timeout = tool.server.get("timeout_sec") or timeout
+                    mcp_call = lambda server, mcp_tool, payload: mcp_http_call(  # noqa: E731
+                        server, mcp_tool, payload, timeout=http_timeout)
+                elif transport == "stdio" and tool.server.get("command"):
+                    mcp_call = lambda server, mcp_tool, payload: mcp_stdio_call(  # noqa: E731
+                        server, mcp_tool, payload, timeout=timeout)
+                else:
                     return _refuse(name, "no-transport", source=tool.source,
                                    args=args, path=receipts)
-                mcp_call = lambda server, mcp_tool, payload: mcp_stdio_call(  # noqa: E731
-                    server, mcp_tool, payload, timeout=timeout)
             try:
                 result = mcp_call(tool.server, tool.server.get("_tool", ""), args)
+            except McpError as exc:
+                # Transport failures are named refusals with a receipt, never
+                # a silent empty result.
+                _tool_receipt(name, "refused", exc.code, source=tool.source,
+                              args=args, path=receipts)
+                log.error("TOOL REFUSED tool=%s reason=%s", name, exc.code)
+                return False, exc.code
             except Exception as exc:
                 _tool_receipt(name, "error", type(exc).__name__,
                               source=tool.source, args=args, path=receipts)
@@ -310,6 +358,48 @@ DEFAULT_HANDLERS = {
 }
 
 
+# ── MCP transports ──────────────────────────────────────────────────────────
+MCP_TRANSPORTS = frozenset({"stdio", "http"})
+
+
+class McpError(RuntimeError):
+    """A named MCP transport failure; ``code`` goes into the receipt."""
+
+    code = "mcp-error"
+
+    def __init__(self, message: str = "", code: str | None = None):
+        self.code = code or self.code
+        super().__init__("%s: %s" % (self.code, message or self.code))
+
+
+class McpUnreachable(McpError):
+    code = "mcp-unreachable"
+
+
+class McpTimeout(McpError):
+    code = "mcp-timeout"
+
+
+class McpContentType(McpError):
+    code = "mcp-content-type"
+
+
+class McpMalformedEvent(McpError):
+    code = "mcp-malformed-event"
+
+
+class McpHttpStatus(McpError):
+    code = "mcp-http-status"
+
+
+class McpUnknownReply(McpError):
+    code = "mcp-unknown-reply"
+
+
+class McpAuthUnresolved(McpError):
+    code = "mcp-auth-unresolved"
+
+
 # ── MCP over stdio ───────────────────────────────────────────────────────────
 class McpStdioClient:
     """Minimal MCP client: newline-delimited JSON-RPC 2.0 over a child's stdio.
@@ -344,7 +434,7 @@ class McpStdioClient:
         for _ in range(200):
             line = self.proc.stdout.readline()
             if not line:
-                raise ConnectionError("mcp server closed the pipe")
+                raise McpUnreachable("mcp server closed the pipe")
             line = line.strip()
             if not line:
                 continue
@@ -355,10 +445,10 @@ class McpStdioClient:
             if message.get("id") != req_id:
                 continue  # a server notification or an earlier reply
             if "error" in message:
-                raise RuntimeError("mcp error: %s" % (
+                raise McpUnknownReply("server error: %s" % (
                     (message.get("error") or {}).get("message", "unknown")))
             return message.get("result")
-        raise TimeoutError("mcp: no reply for request %d" % req_id)
+        raise McpTimeout("no reply for request %d" % req_id)
 
     def request(self, method: str, params: dict | None = None):
         self._next_id += 1
@@ -413,3 +503,188 @@ def mcp_stdio_call(server: dict, tool: str, args: dict, *,
     finally:
         client.close()
     return result
+
+
+# ── MCP over HTTP (JSON-RPC replies as JSON or SSE) ─────────────────────────
+class McpHttpClient:
+    """MCP over HTTP: POST JSON-RPC, read a JSON or Server-Sent-Events reply.
+
+    Same three calls as the stdio client (``initialize``,
+    ``notifications/initialized``, ``tools/call``). The reply may be
+    ``application/json`` or ``text/event-stream`` whose ``data:`` frames
+    carry the JSON-RPC message. Failures are named (unreachable, timeout,
+    wrong content type, malformed event, HTTP status), so a caller can
+    receipt the cause instead of reporting an empty result.
+    """
+
+    MAX_BODY = 8 * 1024 * 1024
+
+    def __init__(self, url: str, *, auth_ref: dict | None = None,
+                 timeout: float = 20.0):
+        if not url:
+            raise McpUnreachable("http transport declared without a url")
+        self.url = url
+        self.timeout = float(timeout)
+        self._next_id = 0
+        self.headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if auth_ref:
+            try:
+                token = config_registry.resolve_credential(auth_ref)
+            except config_registry.RegistryError as exc:
+                raise McpAuthUnresolved(str(exc)) from None
+            self.headers["Authorization"] = "Bearer " + token
+
+    # -- transport -------------------------------------------------------
+    def _post(self, payload: dict) -> bytes:
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        request = urllib.request.Request(self.url, data=body, headers=self.headers,
+                                         method="POST")
+        try:
+            resp = urllib.request.urlopen(request, timeout=self.timeout)
+        except McpError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise McpHttpStatus("HTTP %s" % exc.code) from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+                raise McpTimeout("connect timed out") from None
+            raise McpUnreachable(str(type(exc.reason).__name__)) from None
+        except (socket.timeout, TimeoutError):
+            raise McpTimeout("request timed out") from None
+        except OSError as exc:
+            raise McpUnreachable(type(exc).__name__) from None
+        content_type = (resp.headers.get("Content-Type") or "")
+        resp.content_type = content_type.split(";")[0].strip().lower()
+        status = getattr(resp, "status", 200)
+        if not 200 <= status < 300:
+            resp.close()
+            raise McpHttpStatus("HTTP %s" % status)
+        return resp
+
+    @staticmethod
+    def _parse(message_text: str) -> dict:
+        try:
+            message = json.loads(message_text)
+        except ValueError:
+            raise McpMalformedEvent("reply is not JSON") from None
+        if not isinstance(message, dict):
+            raise McpMalformedEvent("reply is not a JSON object")
+        return message
+
+    @staticmethod
+    def _unwrap(message: dict, req_id: int):
+        if message.get("id") != req_id:
+            return None
+        if "error" in message:
+            raise McpUnknownReply("server error: %s" % (
+                (message.get("error") or {}).get("message", "unknown")))
+        return message.get("result")
+
+    def _read_sse(self, resp, req_id: int):
+        data_lines: list[str] = []
+
+        def flush():
+            if not data_lines:
+                return None
+            payload = "\n".join(data_lines)
+            data_lines.clear()
+            return self._unwrap(self._parse(payload), req_id)
+
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if not line:
+                result = flush()
+                if result is not None:
+                    return result
+                continue
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            if field == "data":
+                data_lines.append(value[1:] if value.startswith(" ") else value)
+        result = flush()
+        if result is not None:
+            return result
+        raise McpUnknownReply("no reply for request %d in stream" % req_id)
+
+    def request(self, method: str, params: dict | None = None):
+        self._next_id += 1
+        req_id = self._next_id
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method,
+                   "params": params or {}}
+        resp = self._post(payload)
+        try:
+            content_type = getattr(resp, "content_type", "")
+            if content_type == "application/json":
+                raw = resp.read(self.MAX_BODY)
+                result = self._unwrap(self._parse(raw.decode("utf-8", "replace")),
+                                      req_id)
+                if result is None:
+                    raise McpMalformedEvent("reply id does not match request %d" % req_id)
+                return result
+            if content_type == "text/event-stream":
+                return self._read_sse(resp, req_id)
+            raise McpContentType("unexpected content type %r" % (content_type or ""))
+        except McpError:
+            raise
+        except (socket.timeout, TimeoutError):
+            raise McpTimeout("reply timed out") from None
+        except OSError as exc:
+            raise McpUnreachable(type(exc).__name__) from None
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        # A notification has no id; servers may answer 202/204 or nothing.
+        try:
+            resp = self._post({"jsonrpc": "2.0", "method": method,
+                               "params": params or {}})
+        except McpError:
+            return
+        try:
+            resp.read(4096)
+        except OSError:
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def initialize(self) -> dict:
+        result = self.request("initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "helix-agent", "version": "0.1.0"},
+        })
+        self.notify("notifications/initialized")
+        return result if isinstance(result, dict) else {}
+
+    def list_tools(self) -> list[dict]:
+        result = self.request("tools/list", {})
+        tools = (result or {}).get("tools") if isinstance(result, dict) else None
+        return tools if isinstance(tools, list) else []
+
+    def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+        result = self.request("tools/call", {"name": name,
+                                             "arguments": arguments or {}})
+        return result if isinstance(result, dict) else {}
+
+    def close(self) -> None:  # parity with the stdio client
+        return None
+
+
+def mcp_http_call(server: dict, tool: str, args: dict, *,
+                  timeout: float | None = None) -> dict:
+    """Call one MCP tool over the declared HTTP/SSE transport."""
+    client = McpHttpClient(server.get("url") or "",
+                           auth_ref=server.get("auth_ref"),
+                           timeout=timeout or server.get("timeout_sec", 20))
+    client.initialize()
+    return client.call_tool(tool, args)
