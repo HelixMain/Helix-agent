@@ -808,9 +808,14 @@ async def run_agent_turn(messages: list[dict], *, budget=None, llm=None,
             name, args, call_id = parse_tool_call(call)
             if budget is not None:
                 budget.step("tool")
-            ok, payload = registry.execute(
-                name, args, approval_token=tokens.get(name), secret=SK_BYTES,
-                handlers=handlers, receipts=receipts)
+            # One bounded retry policy for every door: transient transport or
+            # timeout faults on a non-consequential tool may be retried once;
+            # a refusal or a consequential call is never silently repeated.
+            ok, payload = toolbelt.execute_with_retry(
+                registry, name, args, approval_token=tokens.get(name),
+                secret=SK_BYTES, handlers=handlers, receipts=receipts,
+                task_id=(budget.task_id if budget is not None else None),
+                call_id=call_id)
             body = ({"ok": True, "result": payload} if ok
                     else {"ok": False, "refused": payload})
             history.append({
@@ -1585,9 +1590,33 @@ def run_health_cli(argv: list[str]) -> int:
     return provider_health.exit_code(report)
 
 
+def run_tool_history_cli(argv: list[str]) -> int:
+    """``--tool-history TASK``: read a task's recorded calls, run nothing.
+
+    Exit 0 when records exist, 2 when the task has none (an unknown task is
+    not an error, but it is not a pass either), 64 on a bad invocation.
+    """
+    import tool_history
+    if "--tool-history" not in argv:
+        return 64
+    index = argv.index("--tool-history")
+    task_id = argv[index + 1] if index + 1 < len(argv) else ""
+    if not task_id or task_id.startswith("--"):
+        print("--tool-history needs a task id", file=sys.stderr)
+        return 64
+    report = tool_history.report(task_id)
+    if "--json" in argv:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(tool_history.render(report))
+    return 0 if report["records"] else 2
+
+
 if __name__ == "__main__":
     if "--health" in sys.argv[1:]:
         raise SystemExit(run_health_cli(sys.argv[1:]))
+    if "--tool-history" in sys.argv[1:]:
+        raise SystemExit(run_tool_history_cli(sys.argv[1:]))
     if "--identity" in sys.argv[1:]:
         # Ops/acceptance helper: print the identity descriptor both doors
         # use, so two runs can be compared without starting a transport.

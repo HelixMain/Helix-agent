@@ -67,7 +67,7 @@ DEV_ONLY_IMPORTS = {
 LOCAL_MODULES = {
     "agent", "agent_messaging", "config_registry", "helix_runtime", "lifecycle",
     "param_validate", "provider_health", "provider_select", "toolbelt",
-    "tool_health", "acp_adapter", "messaging", "scripts",
+    "tool_health", "tool_history", "acp_adapter", "messaging", "scripts",
 }
 
 

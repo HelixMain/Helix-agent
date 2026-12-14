@@ -71,6 +71,8 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_SERVED_ROLES` | unset | Extra roles this runtime serves (comma separated) on top of `helix-agent`; a document naming any other role is refused at load. |
 | `HELIX_APPROVALS_FILE` | `<state dir>/approvals.json` | Owner-issued tool approvals `{tool_name: token}` for the model tool-call loop. Tokens come from `agent.approve_action`; the inbox must not be writable by this process (see below). |
 | `HELIX_APPROVALS_ALLOW_SAME_UID` | unset | `1` accepts a same-uid writable approvals inbox. Documented weaker mode: the agent could then mint its own token. |
+| `HELIX_TOOL_HISTORY_DIR` | `<state dir>/tool-history` | Per-task tool-call history (`<task id>.jsonl`, owner-only). See Tool execution history below. |
+| `HELIX_TOOL_RETRIES` | `1` | Extra attempts for a transient fault on a non-consequential tool, clamped 0..3. Invalid values fall back to 1. |
 
 Model/provider and memory settings are **not** code constants any more:
 they come from the provider registry document read via `HELIX_CONFIG`
@@ -554,6 +556,59 @@ failed but not verified.
 
 The top-level `ok` and `complete` are the AND of both sides, so a healthy
 model cannot hide a broken toolbelt.
+
+### Tool execution history and retries
+
+Every tool attempt made for a task is appended to that task's own history
+file, `<state dir>/tool-history/<task id>.jsonl` (0600, one JSON line per
+attempt), and can be read later without re-running anything:
+
+```
+agent.py --tool-history TASK [--json]
+```
+
+Exit 0 when records exist, 2 when the task has none, 64 on a bad invocation.
+Each record carries the tool name, source, transport, attempt number, call
+id (when the model supplied one), timestamp, decision
+(`granted`/`refused`/`failed`), a named reason, a fault class, and a
+SHA-256 digest of the arguments. Argument values, tool output and
+credentials are never written, so a report says which call happened, not
+what it carried. The shared receipt log still records every attempt as
+before; this per-task file adds ordering and retry attempts for one task.
+
+Retries are bounded and named. `toolbelt.fault_class` maps each failure
+code to `transport`, `timeout`, `refused`, `approval-required`,
+`schema-invalid` or `execution`, and `execute_with_retry` (used by the
+agent loop for every door) retries at most `HELIX_TOOL_RETRIES` extra times
+(default 1, maximum 3), only on a `transport` or `timeout` fault, and only
+for a non-consequential tool. A refusal, a schema error and an approval
+failure are never retried. A consequential tool is never retried
+automatically: the refusal is recorded as `retry-refused:consequential`,
+and a model that wants to try again must make a new call, which a spent
+approval token cannot authorise.
+
+Replay protection: a non-empty call id that already executed
+(`granted`) in the same task is refused as `replay-refused` before anything
+runs, including after a restart. A refused attempt does not block its call
+id, so a call refused for a missing approval can be retried with the same
+id once the owner approves.
+
+Honest limits:
+
+- The history is a local append-only journal and is not fsynced; a hard
+  power loss can lose the last line, and a crash between the tool call and
+  the append can leave an executed call unrecorded (the receipt log has the
+  same exposure). A history write that fails returns no record and does not
+  fail the call.
+- A record proves what this runtime decided, not what a remote server did
+  with a request it may have received before a timeout. That is why a
+  timeout on a consequential tool is never auto-retried.
+- Replay protection is per task and per non-empty call id. A model that
+  omits the id, or a caller that starts a new task, gets a new call.
+- History files are never pruned here; growth is one short line per attempt
+  in an operator-owned state directory.
+- Without a task budget (no task id) the loop records no per-task history;
+  the shared receipt is the only record for that call.
 
 ### Capability checks (reply side)
 

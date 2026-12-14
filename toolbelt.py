@@ -45,6 +45,7 @@ from pathlib import Path
 import config_registry
 import helix_runtime as runtime
 import param_validate
+import tool_history
 
 log = logging.getLogger("helix-agent")
 
@@ -54,6 +55,60 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_SCHEMA = {"type": "object", "properties": {},
                   "additionalProperties": True}
 TOOL_RECEIPT_VERSION = 1
+
+# -- failure classes and retry policy ----------------------------------------
+#: Gate refusals: the call was not attempted, so repeating it unchanged can
+#: only produce the same answer. Never retried, never auto-repeated.
+REFUSAL_REASONS = frozenset({
+    "not-registered", "missing-allowlist", "not-allowed", "no-transport",
+    "no-schema", "unsupported-schema", "invalid-arguments", "no-handler",
+    "replay-refused", "mcp-auth-unresolved",
+})
+
+#: Transport faults may be retried because the request provably did not
+#: complete a reply. A timeout may or may not have reached the server, which
+#: is why only non-consequential tools are retried automatically.
+TRANSIENT_FAULTS = frozenset({"transport", "timeout"})
+
+#: Cap: a bounded retry is one extra attempt by default, at most three.
+DEFAULT_TOOL_RETRIES = 1
+MAX_TOOL_RETRIES = 3
+
+
+def fault_class(reason: str) -> str:
+    """Named failure class for one refusal/failure code.
+
+    The classes are the contract a caller branches on: ``transport``,
+    ``timeout``, ``refused``, ``approval-required``, ``schema-invalid`` or
+    ``execution``. An unknown code is ``execution`` so it is never retried
+    by accident.
+    """
+    code = str(reason or "")
+    if code.startswith("approval-"):
+        return "approval-required"
+    if code in ("invalid-arguments", "unsupported-schema", "no-schema"):
+        return "schema-invalid"
+    if code in REFUSAL_REASONS:
+        return "refused"
+    if code == "mcp-timeout":
+        return "timeout"
+    if code.startswith("mcp-"):
+        return "transport"
+    return "execution"
+
+
+def retry_limit(value: int | None = None) -> int:
+    """Retries allowed for one call (HELIX_TOOL_RETRIES, clamped 0..3)."""
+    if value is None:
+        raw = os.environ.get("HELIX_TOOL_RETRIES", str(DEFAULT_TOOL_RETRIES)).strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            value = DEFAULT_TOOL_RETRIES
+    try:
+        return max(0, min(int(value), MAX_TOOL_RETRIES))
+    except (TypeError, ValueError):
+        return DEFAULT_TOOL_RETRIES
 
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -206,9 +261,15 @@ class ToolRegistry:
                     public = f"{server['name']}.{tool_name}"
                     declared = (tool_spec.get("parameters", tool_spec.get("inputSchema"))
                                 if isinstance(tool_spec, dict) else None)
+                    # A server tool can be declared consequential, so the
+                    # approval gate and the no-auto-retry rule apply to it
+                    # even when its name is not on the built-in list.
+                    consequential = (bool(tool_spec.get("consequential", False))
+                                     if isinstance(tool_spec, dict) else False)
                     server_for_tool = dict(server, _tool=tool_name)
                     self.tools[public] = Tool(public, f"mcp:{server['name']}", "mcp",
                                               description, server=server_for_tool,
+                                              consequential=consequential,
                                               parameters=declared
                                               if isinstance(declared, dict) else None)
 
@@ -316,8 +377,68 @@ class ToolRegistry:
     def execute(self, tool_name: str, args=None, *, approval_token: str | None = None,
                 secret: bytes = b"", handlers: dict | None = None,
                 mcp_call=None, receipts: str | Path | None = None,
-                timeout: float = 20.0) -> tuple[bool, object]:
-        """Run one declared, allow-listed tool. Returns (ok, result|reason)."""
+                timeout: float = 20.0, task_id: str | None = None,
+                call_id: str = "", attempt: int = 1,
+                history_dir: str | Path | None = None) -> tuple[bool, object]:
+        """Run one declared, allow-listed tool; record the attempt.
+
+        Returns ``(ok, result|reason)``. With a ``task_id`` the attempt is
+        also appended to that task's durable history, and a non-empty
+        ``call_id`` that already executed in the same task is refused as
+        ``replay-refused`` before anything runs.
+        """
+        name = (tool_name or "").strip()
+        args = args if isinstance(args, dict) else {}
+        tool = self.tools.get(name)
+        if task_id and call_id and tool_history.was_granted(
+                task_id, call_id,
+                path=(tool_history.path_for(task_id, directory=history_dir)
+                      if history_dir else None)):
+            ok, payload = _refuse(
+                name, "replay-refused",
+                source=(tool.source if tool else ""), args=args, path=receipts,
+                detail="call id already executed in this task")
+            self._record_task(task_id, name, ok, payload, tool, args, call_id,
+                              attempt, history_dir)
+            return ok, payload
+
+        ok, payload = self._execute(
+            name, args, approval_token=approval_token, secret=secret,
+            handlers=handlers, mcp_call=mcp_call, receipts=receipts,
+            timeout=timeout)
+        self._record_task(task_id, name, ok, payload, tool, args, call_id,
+                          attempt, history_dir)
+        return ok, payload
+
+    def _record_task(self, task_id: str | None, name: str, ok: bool, payload,
+                     tool: "Tool | None", args: dict, call_id: str,
+                     attempt: int, directory: str | Path | None) -> None:
+        """One history line per attempt; a no-op without a task id."""
+        if not task_id:
+            return
+        if ok:
+            decision, reason, fault = tool_history.GRANTED, "ok", ""
+        else:
+            reason = str(payload or "")
+            decision = (tool_history.REFUSED
+                        if reason in REFUSAL_REASONS or reason.startswith("approval-")
+                        else tool_history.FAILED)
+            fault = fault_class(reason)
+        tool_history.record(
+            task_id, name, decision, reason,
+            source=(tool.source if tool else ""),
+            transport=(tool.server.get("transport", "stdio")
+                       if tool is not None and tool.kind == "mcp" else "builtin"),
+            args=args, fault=fault, attempt=attempt, call_id=call_id,
+            path=(tool_history.path_for(task_id, directory=directory)
+                  if directory else None))
+
+    def _execute(self, tool_name: str, args=None, *,
+                 approval_token: str | None = None,
+                 secret: bytes = b"", handlers: dict | None = None,
+                 mcp_call=None, receipts: str | Path | None = None,
+                 timeout: float = 20.0) -> tuple[bool, object]:
+        """The gates and the call; no history, no replay check."""
         name = (tool_name or "").strip()
         args = args if isinstance(args, dict) else {}
         tool = self.tools.get(name)
@@ -422,6 +543,57 @@ class ToolRegistry:
                       args=args, path=receipts)
         log.info("TOOL EXECUTED tool=%s source=%s", name, tool.source)
         return True, result
+
+
+def execute_with_retry(registry: ToolRegistry, tool_name: str, args=None, *,
+                       retries: int | None = None, task_id: str | None = None,
+                       call_id: str = "", history_dir: str | Path | None = None,
+                       **kwargs) -> tuple[bool, object]:
+    """Run a tool with a bounded, named-class retry policy.
+
+    Only ``transport`` and ``timeout`` faults on a **non-consequential**
+    tool are retried, and at most ``HELIX_TOOL_RETRIES`` extra attempts
+    (0..3, default 1). Gate refusals, schema errors and approval failures
+    are never retried: the answer would be identical and the receipt log
+    should not fill with noise.
+
+    A consequential tool is **never** retried automatically: the first
+    attempt may already have happened on the far side, so a silent second
+    send is exactly the failure the approval gate exists to prevent. The
+    refusal is recorded in the task history as
+    ``retry-refused:consequential``. A model that wants to try again must
+    make a new call, and a used approval token cannot authorise it.
+    """
+    name = (tool_name or "").strip()
+    args = args if isinstance(args, dict) else {}
+    limit = retry_limit(retries)
+    tool = registry.tools.get(name)
+    consequential = bool(tool and tool.consequential)
+    attempt = 0
+    while True:
+        attempt += 1
+        ok, payload = registry.execute(
+            tool_name, args, task_id=task_id, call_id=call_id,
+            attempt=attempt, history_dir=history_dir, **kwargs)
+        if ok:
+            return ok, payload
+        fault = fault_class(payload)
+        if fault not in TRANSIENT_FAULTS:
+            return ok, payload
+        if consequential:
+            if task_id:
+                tool_history.record(
+                    task_id, name, tool_history.REFUSED,
+                    "retry-refused:consequential",
+                    source=(tool.source if tool else ""),
+                    transport=(tool.server.get("transport", "stdio")
+                               if tool is not None and tool.kind == "mcp" else "builtin"),
+                    args=args, fault=fault, attempt=attempt, call_id=call_id,
+                    path=(tool_history.path_for(task_id, directory=history_dir)
+                          if history_dir else None))
+            return ok, payload
+        if attempt > limit:
+            return ok, payload
 
 
 def load_registry(path: str | Path | None = None) -> ToolRegistry:
