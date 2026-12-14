@@ -539,6 +539,29 @@ class Registry:
             "limits": {"max_output_tokens": int(max_output),
                        "timeout_sec": float(timeout)},
             "health": merged.get("health") if isinstance(merged.get("health"), dict) else {},
+            # The same slot shape the canonical reader produces, so selection
+            # and failover behave identically for both document shapes.
+            "slot": {
+                "role": merged.get("agent", {}).get("role", ""),
+                "where": "provider %r" % provider["id"],
+                "adapter": provider["adapter"],
+                "servable": True,
+                "base_url": base_url,
+                "model": model_id.strip(),
+                "tier": model.get("tier") if isinstance(model.get("tier"), str) else None,
+                "tiers": normalise_tiers(model),
+                "enabled": True,
+                "capabilities": None,
+                "max_output_tokens": int(max_output),
+                "timeout_sec": float(timeout),
+                "fallback": normalise_fallbacks(model.get("fallbacks"), slot=model),
+                "credential_ref": ref,
+                "relays": provider["relays"],
+                "bridge": provider["bridge"],
+                "health": normalise_health(merged.get("health") if isinstance(
+                    merged.get("health"), dict) and "path" in merged.get("health", {})
+                    else None, base_url=base_url),
+            },
         }
 
     def _model_from_slot(self) -> dict:

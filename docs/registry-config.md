@@ -221,3 +221,33 @@ agent's identity; only a SID/acting-layer change does.
 4. **`health` consumer.** Accepted and exposed, but nothing in helix-agent
    acts on it yet (no probing loop); if OMO expects the runtime to probe,
    that is a new slice.
+
+## Selection and failover (implemented)
+
+`provider_select.py` implements the contract's selection algorithm over one
+normalised slot, and `agent.chat_completion` uses it for every model call:
+
+1. The **primary** candidate (the slot's `model`/`tier`).
+2. The remaining **tiers in declared order** — `tiers` is a JSON object, so
+   declaration order is promotion order.
+3. The **fallbacks in declared order** (a string is a model on the same
+   adapter; an object may set `enabled`, `capabilities`, `tier`).
+
+A candidate is skipped when it is disabled (`disabled`), or when a capability
+was requested and it declares capabilities without it
+(`capability_missing`; `[]` serves nothing). A model named twice appears
+once. When nothing qualifies the refusal is
+`PORT_UNSUPPORTED_CAPABILITY` (a capability was asked for) or
+`PORT_PROVIDER_ERROR`, naming the role and listing why each candidate was
+skipped.
+
+Failover follows the **code, never the message**. Only
+`PORT_RATE_LIMITED`, `PORT_TIMEOUT` and `PORT_PROVIDER_ERROR` move to the
+next candidate; `PORT_AUTH_FAILED` and `PORT_INVALID_INPUT` stop at once,
+because bad credentials or bad input do not improve on another model. HTTP
+status maps as 401/403 → `PORT_AUTH_FAILED`, 429 → `PORT_RATE_LIMITED`,
+408 → `PORT_TIMEOUT`, other 4xx → `PORT_INVALID_INPUT`, 5xx → 
+`PORT_PROVIDER_ERROR`.
+
+`max_output_tokens` is a cap, not a demand: a caller asking for more gets the
+cap (`_cap_tokens`), because a truncated long answer beats a failed short one.

@@ -25,6 +25,7 @@ import minipae
 import helix_runtime as runtime
 import agent_messaging as messaging
 import config_registry
+import provider_select
 import lifecycle
 import toolbelt
 
@@ -254,6 +255,8 @@ def compile_system_prompt(card: dict | None) -> str:
 
 BUSINESS_CARD = load_business_card(CARD_PATH)
 SYSTEM_PROMPT = compile_system_prompt(BUSINESS_CARD)
+#: Used only when a slot declares no timeout_sec of its own.
+DEFAULT_TURN_TIMEOUT = 30.0
 
 
 def memory_namespace_for(card_id: str) -> str:
@@ -507,53 +510,91 @@ def is_agent_voice_active() -> bool:
 
 
 # ── LLM call ─────────────────────────────────────────────────────────────────
+async def _post_chat(candidate: dict, payload: dict, key: str) -> dict:
+    """One provider attempt. Raises PortError carrying a contract code."""
+    url = str(candidate["base_url"]).rstrip("/") + "/chat/completions"
+    try:
+        async with httpx.AsyncClient(
+                timeout=candidate.get("timeout_sec") or DEFAULT_TURN_TIMEOUT) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {key}",
+                         "Content-Type": "application/json"},
+                json=payload,
+            )
+    except Exception as exc:
+        raise provider_select.PortError(
+            provider_select.code_for_exception(exc), type(exc).__name__) from None
+    if resp.status_code >= 400:
+        raise provider_select.PortError(
+            provider_select.code_for_status(resp.status_code),
+            "HTTP %d" % resp.status_code)
+    try:
+        return resp.json()
+    except ValueError:
+        raise provider_select.PortError(
+            provider_select.PORT_PROVIDER_ERROR, "reply is not JSON") from None
+
+
 async def chat_completion(messages: list[dict], *,
                           tools: list[dict] | None = None) -> dict:
     """One raw model request through the registry-selected provider.
 
     Returns ``{content, tool_calls, finish_reason, model, provider}``. A
     configuration failure raises ``config_registry.RegistryError`` by name
-    (never a fallback provider); a transport failure degrades to the soft
-    retry line, as before.
+    (never a fallback provider). Selection walks the slot: the primary, then
+    the declared tiers in promotion order, then the fallbacks, failing over
+    only on a retryable port code (rate limit, timeout, provider error). A
+    non-retryable code stops at once, because bad credentials or bad input do
+    not improve on another model.
     """
     config = config_registry.model_config()
     key = config_registry.resolve_credential(config["credential_ref"])
-    payload = {
-        "model": config["model"],
+    slot = provider_select.slot_for(config)
+    base_payload = {
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-        "max_tokens": config["limits"]["max_output_tokens"],
     }
     if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+        base_payload["tools"] = tools
+        base_payload["tool_choice"] = "auto"
+
+    async def attempt(candidate):
+        payload = dict(base_payload, model=candidate["model"],
+                       max_tokens=_cap_tokens(config, candidate))
+        return await _post_chat(candidate, payload, key)
+
     try:
-        async with httpx.AsyncClient(timeout=config["limits"]["timeout_sec"]) as client:
-            resp = await client.post(
-                config["url"],
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as exc:
-        log.error("LLM call failed provider=%s model=%s: %s",
-                  config["provider_id"], config["model"], type(exc).__name__)
+        data, trail = await provider_select.run(attempt, slot)
+    except provider_select.PortError as exc:
+        log.error("LLM call failed provider=%s code=%s trail=%s",
+                  config["provider_id"], exc.code,
+                  [(step["model"], step.get("code")) for step in getattr(exc, "trail", [])])
         return {"content": "I'm thinking... try again shortly.", "tool_calls": [],
                 "finish_reason": "error", "model": config["model"],
-                "provider": config["provider_id"]}
+                "provider": config["provider_id"], "error_code": exc.code,
+                "attempts": getattr(exc, "reasons", [])}
     choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
     message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
     calls = message.get("tool_calls")
+    winner = trail[-1]
+    if winner["source"] != "primary":
+        log.warning("LLM answered from %s (%s) after %d attempt(s)",
+                    winner["model"], winner["source"], len(trail))
     return {
         "content": str(message.get("content") or ""),
         "tool_calls": calls if isinstance(calls, list) else [],
         "finish_reason": choice.get("finish_reason", ""),
-        "model": config["model"],
+        "model": winner["model"],
         "provider": config["provider_id"],
+        "source": winner["source"],
     }
+
+
+def _cap_tokens(config: dict, candidate: dict) -> int:
+    """A caller never exceeds the role's cap; over-asking is clipped, not failed."""
+    cap = config["limits"]["max_output_tokens"]
+    slot_cap = candidate.get("max_output_tokens")
+    return int(min(cap, slot_cap)) if slot_cap else int(cap)
 
 
 async def call_llm(messages: list[dict]) -> str:
