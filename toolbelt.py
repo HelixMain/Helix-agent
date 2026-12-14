@@ -1,0 +1,415 @@
+"""Tool permission scoping, skills and MCP servers (Wave 2, section 10).
+
+One place decides whether a tool may run, and every decision leaves a
+receipt. Declarations live in a JSON config file — registering a skill or
+an MCP server needs no code edit:
+
+    {
+      "v": 1,
+      "allow": ["echo", "files.read_text"],          # per-agent allow-list
+      "tools": {"echo": {"kind": "builtin", "description": "Echo text back"}},
+      "skills": [{"name": "greeting", "description": "Say hello",
+                  "tools": ["echo"]}],
+      "mcp_servers": [{"name": "files", "transport": "stdio",
+                       "command": ["python3", "/path/to/server.py"],
+                       "tools": [{"name": "read_text", "description": "..."}]}]
+    }
+
+Rules:
+
+* deny by default — no ``allow`` list means every tool is refused
+  (reason ``missing-allowlist``); a tool outside the list is refused
+  (``not-allowed``); an undeclared tool is refused (``not-registered``).
+* every refusal writes a receipt carrying the tool name and the reason,
+  and is logged at ERROR, so a refusal is visible, never silent.
+* an MCP tool runs over a real stdio MCP session (JSON-RPC 2.0,
+  initialize/tools/call, revision 2024-11-05) started from its declared
+  command; a caller may inject its own transport instead.
+* consequential tools (``runtime.CONSEQUENTIAL_ACTIONS`` or
+  ``"consequential": true``) additionally need a valid approval token.
+
+Receipts hold the tool name, source, decision, reason and a digest of the
+arguments — never argument values, credentials or tool output.
+"""
+
+import hashlib
+import json
+import logging
+import os
+import subprocess
+from pathlib import Path
+
+import helix_runtime as runtime
+
+log = logging.getLogger("helix-agent")
+
+CONFIG_VERSION = 1
+MCP_PROTOCOL_VERSION = "2024-11-05"
+TOOL_RECEIPT_VERSION = 1
+
+
+# ── Config ───────────────────────────────────────────────────────────────────
+def config_path() -> Path:
+    override = os.environ.get("HELIX_TOOLS_CONFIG", "").strip()
+    return Path(override) if override else runtime.state_dir() / "tools.json"
+
+
+def allowlist_override() -> list[str] | None:
+    """HELIX_TOOL_ALLOWLIST (comma separated) when set, else None."""
+    raw = os.environ.get("HELIX_TOOL_ALLOWLIST", "").strip()
+    if not raw:
+        return None
+    return [name.strip() for name in raw.split(",") if name.strip()]
+
+
+def _digest(value) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _tool_receipt(tool: str, decision: str, reason: str, *, source: str = "",
+                  args=None, path: str | Path | None = None) -> dict:
+    record = {
+        "v": TOOL_RECEIPT_VERSION,
+        "receipt": "tool",
+        "tool": tool,
+        "source": source,
+        "decision": decision,
+        "reason": reason,
+    }
+    if args is not None:
+        record["params_digest"] = _digest(args)
+    runtime.append_receipt(record, path=Path(path) if path else None)
+    return record
+
+
+def _refuse(tool: str, reason: str, *, source: str = "", args=None,
+            path: str | Path | None = None) -> tuple[bool, str]:
+    _tool_receipt(tool, "refused", reason, source=source, args=args, path=path)
+    log.error("TOOL REFUSED tool=%s reason=%s", tool or "?", reason)
+    return False, reason
+
+
+# ── Registry ─────────────────────────────────────────────────────────────────
+class Tool:
+    def __init__(self, name: str, source: str, kind: str, description: str = "",
+                 server: dict | None = None, consequential: bool = False):
+        self.name = name
+        self.source = source          # "builtin", "skill:<name>", "mcp:<server>"
+        self.kind = kind              # "builtin" | "mcp"
+        self.description = description
+        self.server = server or {}
+        self.consequential = consequential or name in runtime.CONSEQUENTIAL_ACTIONS
+
+    def describe(self) -> dict:
+        data = {"name": self.name, "source": self.source, "kind": self.kind,
+                "description": self.description,
+                "consequential": self.consequential}
+        if self.kind == "mcp":
+            data["mcp_server"] = self.server.get("name", "")
+            data["tool"] = self.server.get("_tool", self.name.split(".", 1)[-1])
+        return data
+
+
+class ToolRegistry:
+    """Declared tools for one agent, loaded from config (never from code)."""
+
+    def __init__(self, config: dict | None = None, *, source_path: str | Path | None = None):
+        config = config if isinstance(config, dict) else {}
+        self.path = str(source_path) if source_path else str(config_path())
+        self.tools: dict[str, Tool] = {}
+        self.skills: list[dict] = []
+        self.mcp_servers: list[dict] = []
+        self.problems: list[str] = []
+        raw_allow = config.get("allow")
+        self.config_allow = ([str(n) for n in raw_allow if str(n).strip()]
+                             if isinstance(raw_allow, list) else None)
+        self._load(config)
+
+    # -- loading ---------------------------------------------------------
+    def _load(self, config: dict) -> None:
+        if config and config.get("v") not in (None, CONFIG_VERSION):
+            self.problems.append("unsupported-config-version")
+
+        declared = config.get("tools")
+        if isinstance(declared, dict):
+            for name, spec in declared.items():
+                if not isinstance(name, str) or not name.strip():
+                    self.problems.append("bad-tool-name")
+                    continue
+                spec = spec if isinstance(spec, dict) else {}
+                kind = spec.get("kind", "builtin")
+                if kind != "builtin":
+                    self.problems.append(f"unsupported-tool-kind:{name}")
+                    continue
+                self.tools[name.strip()] = Tool(
+                    name.strip(), "builtin", "builtin",
+                    str(spec.get("description", "") or ""),
+                    consequential=bool(spec.get("consequential", False)))
+
+        servers = config.get("mcp_servers")
+        if isinstance(servers, list):
+            for entry in servers:
+                if not isinstance(entry, dict) or not entry.get("name"):
+                    self.problems.append("bad-mcp-server")
+                    continue
+                server = {
+                    "name": str(entry["name"]),
+                    "transport": str(entry.get("transport", "stdio")),
+                    "command": [str(part) for part in entry.get("command", [])]
+                    if isinstance(entry.get("command"), list) else [],
+                    "url": str(entry.get("url", "") or ""),
+                    "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
+                }
+                if server["transport"] != "stdio":
+                    # http/sse transports are not implemented; declare it
+                    # honestly instead of silently pretending a call works.
+                    self.problems.append(f"unsupported-mcp-transport:{server['name']}")
+                self.mcp_servers.append({k: v for k, v in server.items() if k != "env"})
+                tools = entry.get("tools")
+                if not isinstance(tools, list):
+                    continue
+                for tool_spec in tools:
+                    if isinstance(tool_spec, str):
+                        tool_name, description = tool_spec, ""
+                    elif isinstance(tool_spec, dict) and tool_spec.get("name"):
+                        tool_name = str(tool_spec["name"])
+                        description = str(tool_spec.get("description", "") or "")
+                    else:
+                        self.problems.append(f"bad-mcp-tool:{server['name']}")
+                        continue
+                    public = f"{server['name']}.{tool_name}"
+                    server_for_tool = dict(server, _tool=tool_name)
+                    self.tools[public] = Tool(public, f"mcp:{server['name']}", "mcp",
+                                              description, server=server_for_tool)
+
+        skills = config.get("skills")
+        if isinstance(skills, list):
+            for entry in skills:
+                if not isinstance(entry, dict) or not entry.get("name"):
+                    self.problems.append("bad-skill")
+                    continue
+                name = str(entry["name"])
+                declared_tools = [str(t) for t in entry.get("tools", [])
+                                  if str(t).strip()]
+                missing = [t for t in declared_tools if t not in self.tools]
+                skill = {"name": name,
+                         "description": str(entry.get("description", "") or ""),
+                         "tools": declared_tools}
+                if missing:
+                    # Deny by default: an unknown capability is not granted.
+                    skill["invalid"] = "unknown-tool:" + ",".join(missing)
+                    self.problems.append(f"skill-unknown-tool:{name}")
+                self.skills.append(skill)
+
+    # -- listing ---------------------------------------------------------
+    def list_tools(self) -> list[dict]:
+        return [tool.describe() for tool in sorted(self.tools.values(),
+                                                   key=lambda t: t.name)]
+
+    def list_skills(self) -> list[dict]:
+        return [dict(skill) for skill in self.skills]
+
+    def list_mcp_servers(self) -> list[dict]:
+        return [dict(server) for server in self.mcp_servers]
+
+    def allowed(self) -> list[str] | None:
+        """Effective allow-list: env override, else config, else None."""
+        override = allowlist_override()
+        if override is not None:
+            return override
+        return self.config_allow
+
+    # -- execution -------------------------------------------------------
+    def execute(self, tool_name: str, args=None, *, approval_token: str | None = None,
+                secret: bytes = b"", handlers: dict | None = None,
+                mcp_call=None, receipts: str | Path | None = None,
+                timeout: float = 20.0) -> tuple[bool, object]:
+        """Run one declared, allow-listed tool. Returns (ok, result|reason)."""
+        name = (tool_name or "").strip()
+        args = args if isinstance(args, dict) else {}
+        tool = self.tools.get(name)
+        if tool is None:
+            return _refuse(name, "not-registered", args=args, path=receipts)
+        allow = self.allowed()
+        if allow is None:
+            return _refuse(name, "missing-allowlist", source=tool.source,
+                           args=args, path=receipts)
+        if name not in allow:
+            return _refuse(name, "not-allowed", source=tool.source,
+                           args=args, path=receipts)
+
+        if tool.consequential:
+            try:
+                runtime.require_approval(name, args, approval_token, secret=secret)
+            except runtime.ApprovalRequired as exc:
+                return _refuse(name, f"approval-{exc.reason}", source=tool.source,
+                               args=args, path=receipts)
+            runtime.audit_approval(name, args, True, "ok")
+
+        if tool.kind == "mcp":
+            if mcp_call is None:
+                if not tool.server.get("command"):
+                    return _refuse(name, "no-transport", source=tool.source,
+                                   args=args, path=receipts)
+                mcp_call = lambda server, mcp_tool, payload: mcp_stdio_call(  # noqa: E731
+                    server, mcp_tool, payload, timeout=timeout)
+            try:
+                result = mcp_call(tool.server, tool.server.get("_tool", ""), args)
+            except Exception as exc:
+                _tool_receipt(name, "error", type(exc).__name__,
+                              source=tool.source, args=args, path=receipts)
+                log.error("TOOL ERROR tool=%s error=%s", name, type(exc).__name__)
+                return False, "error:" + type(exc).__name__
+        else:
+            handler = (handlers or {}).get(name) or DEFAULT_HANDLERS.get(name)
+            if handler is None:
+                return _refuse(name, "no-handler", source=tool.source,
+                               args=args, path=receipts)
+            try:
+                result = handler(args)
+            except Exception as exc:
+                _tool_receipt(name, "error", type(exc).__name__,
+                              source=tool.source, args=args, path=receipts)
+                log.error("TOOL ERROR tool=%s error=%s", name, type(exc).__name__)
+                return False, "error:" + type(exc).__name__
+
+        _tool_receipt(name, "executed", "ok", source=tool.source,
+                      args=args, path=receipts)
+        log.info("TOOL EXECUTED tool=%s source=%s", name, tool.source)
+        return True, result
+
+
+def load_registry(path: str | Path | None = None) -> ToolRegistry:
+    """Registry from config; a missing or unreadable file declares nothing."""
+    target = Path(path) if path else config_path()
+    try:
+        data = json.loads(target.read_text())
+    except FileNotFoundError:
+        return ToolRegistry({}, source_path=target)
+    except (OSError, ValueError) as exc:
+        log.error("Tool config %s unusable: %s", target, type(exc).__name__)
+        registry = ToolRegistry({}, source_path=target)
+        registry.problems.append("config-unreadable")
+        return registry
+    if not isinstance(data, dict):
+        registry = ToolRegistry({}, source_path=target)
+        registry.problems.append("config-not-an-object")
+        return registry
+    return ToolRegistry(data, source_path=target)
+
+
+# ── Built-in handlers (harmless only; anything consequential needs approval) ─
+def _echo(args: dict):
+    return {"echo": str(args.get("text", ""))}
+
+
+DEFAULT_HANDLERS = {
+    "echo": _echo,
+}
+
+
+# ── MCP over stdio ───────────────────────────────────────────────────────────
+class McpStdioClient:
+    """Minimal MCP client: newline-delimited JSON-RPC 2.0 over a child's stdio.
+
+    Implements the MCP stdio transport with revision 2024-11-05 messages:
+    ``initialize`` then ``notifications/initialized``, ``tools/list`` and
+    ``tools/call``. Only what a tool call needs is implemented; sampling,
+    resources and prompts are not.
+    """
+
+    def __init__(self, command: list[str], *, env: dict | None = None,
+                 cwd: str | None = None, timeout: float = 20.0):
+        if not command:
+            raise ValueError("mcp: empty command")
+        child_env = dict(os.environ)
+        for key, value in (env or {}).items():
+            child_env[str(key)] = str(value)
+        self._timeout = timeout
+        self._next_id = 0
+        self.proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            env=child_env, cwd=cwd)
+
+    def _write(self, payload: dict) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        self.proc.stdin.flush()
+
+    def _read_result(self, req_id: int):
+        assert self.proc.stdout is not None
+        for _ in range(200):
+            line = self.proc.stdout.readline()
+            if not line:
+                raise ConnectionError("mcp server closed the pipe")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if message.get("id") != req_id:
+                continue  # a server notification or an earlier reply
+            if "error" in message:
+                raise RuntimeError("mcp error: %s" % (
+                    (message.get("error") or {}).get("message", "unknown")))
+            return message.get("result")
+        raise TimeoutError("mcp: no reply for request %d" % req_id)
+
+    def request(self, method: str, params: dict | None = None):
+        self._next_id += 1
+        req_id = self._next_id
+        self._write({"jsonrpc": "2.0", "id": req_id, "method": method,
+                     "params": params or {}})
+        return self._read_result(req_id)
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    def initialize(self) -> dict:
+        result = self.request("initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "helix-agent", "version": "0.1.0"},
+        })
+        self.notify("notifications/initialized")
+        return result if isinstance(result, dict) else {}
+
+    def list_tools(self) -> list[dict]:
+        result = self.request("tools/list", {})
+        tools = (result or {}).get("tools") if isinstance(result, dict) else None
+        return tools if isinstance(tools, list) else []
+
+    def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+        result = self.request("tools/call", {"name": name,
+                                             "arguments": arguments or {}})
+        return result if isinstance(result, dict) else {}
+
+    def close(self) -> None:
+        for stream in (self.proc.stdin, self.proc.stdout):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def mcp_stdio_call(server: dict, tool: str, args: dict, *,
+                   timeout: float = 20.0) -> dict:
+    """Start the declared MCP server, call one tool, return its result."""
+    client = McpStdioClient(server.get("command") or [], env=server.get("env"),
+                            timeout=timeout)
+    try:
+        client.initialize()
+        result = client.call_tool(tool, args)
+    finally:
+        client.close()
+    return result

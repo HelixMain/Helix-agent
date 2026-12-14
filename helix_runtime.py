@@ -85,6 +85,11 @@ def _append_jsonl(path: Path, record: dict) -> bool:
         return False
 
 
+def append_receipt(record: dict, *, path: str | Path | None = None) -> bool:
+    """Append one receipt to the shared receipts log (never raises)."""
+    return _append_jsonl(Path(path) if path else receipts_path(), record)
+
+
 # ── Execution limits ─────────────────────────────────────────────────────────
 class CapExceeded(RuntimeError):
     """A task hit one of its execution caps. ``cap`` is 'time' or 'steps'."""
