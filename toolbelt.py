@@ -45,6 +45,7 @@ from pathlib import Path
 import config_registry
 import helix_runtime as runtime
 import param_validate
+import sandbox
 import tool_history
 
 log = logging.getLogger("helix-agent")
@@ -88,7 +89,7 @@ def fault_class(reason: str) -> str:
         return "approval-required"
     if code in ("invalid-arguments", "unsupported-schema", "no-schema"):
         return "schema-invalid"
-    if code in REFUSAL_REASONS:
+    if code in REFUSAL_REASONS or code.startswith(sandbox.CODE_PREFIX):
         return "refused"
     if code == "mcp-timeout":
         return "timeout"
@@ -163,7 +164,8 @@ def _refuse(tool: str, reason: str, *, source: str = "", args=None,
 class Tool:
     def __init__(self, name: str, source: str, kind: str, description: str = "",
                  server: dict | None = None, consequential: bool = False,
-                 parameters: dict | None = None):
+                 parameters: dict | None = None, filesystem: dict | None = None,
+                 network: dict | None = None):
         self.name = name
         self.source = source          # "builtin", "skill:<name>", "mcp:<server>"
         self.kind = kind              # "builtin" | "mcp"
@@ -172,12 +174,17 @@ class Tool:
         self.consequential = consequential or name in runtime.CONSEQUENTIAL_ACTIONS
         # Argument schema: capability gating is not enough on its own.
         self.parameters = parameters if isinstance(parameters, dict) else None
+        # Declared runtime access, confined by sandbox.py before the handler.
+        self.filesystem = filesystem if isinstance(filesystem, dict) else None
+        self.network = network if isinstance(network, dict) else None
 
     def describe(self) -> dict:
         data = {"name": self.name, "source": self.source, "kind": self.kind,
                 "description": self.description,
                 "consequential": self.consequential,
-                "validates_arguments": self.parameters is not None}
+                "validates_arguments": self.parameters is not None,
+                "confined": (self.filesystem is not None
+                             or self.network is not None)}
         if self.kind == "mcp":
             data["mcp_server"] = self.server.get("name", "")
             data["tool"] = self.server.get("_tool", self.name.split(".", 1)[-1])
@@ -194,6 +201,8 @@ class ToolRegistry:
         self.skills: list[dict] = []
         self.mcp_servers: list[dict] = []
         self.problems: list[str] = []
+        self.sandbox = sandbox.SandboxPolicy(config.get("sandbox"))
+        self.problems.extend(self.sandbox.problems)
         self._schema_cache: dict[str, dict | None] = {}
         raw_allow = config.get("allow")
         self.config_allow = ([str(n) for n in raw_allow if str(n).strip()]
@@ -221,7 +230,9 @@ class ToolRegistry:
                     name.strip(), "builtin", "builtin",
                     str(spec.get("description", "") or ""),
                     consequential=bool(spec.get("consequential", False)),
-                    parameters=parameters if isinstance(parameters, dict) else None)
+                    parameters=parameters if isinstance(parameters, dict) else None,
+                    filesystem=spec.get("filesystem"),
+                    network=spec.get("network"))
 
         servers = config.get("mcp_servers")
         if isinstance(servers, list):
@@ -271,7 +282,13 @@ class ToolRegistry:
                                               description, server=server_for_tool,
                                               consequential=consequential,
                                               parameters=declared
-                                              if isinstance(declared, dict) else None)
+                                              if isinstance(declared, dict) else None,
+                                              filesystem=(tool_spec.get("filesystem")
+                                                          if isinstance(tool_spec, dict)
+                                                          else None),
+                                              network=(tool_spec.get("network")
+                                                       if isinstance(tool_spec, dict)
+                                                       else None))
 
         skills = config.get("skills")
         if isinstance(skills, list):
@@ -291,6 +308,12 @@ class ToolRegistry:
                     skill["invalid"] = "unknown-tool:" + ",".join(missing)
                     self.problems.append(f"skill-unknown-tool:{name}")
                 self.skills.append(skill)
+
+    def reload(self) -> "ToolRegistry":
+        """Re-read the config file in place, so a policy change needs no restart."""
+        fresh = load_registry(self.path)
+        self.__dict__.update(fresh.__dict__)
+        return self
 
     # -- listing ---------------------------------------------------------
     def list_tools(self) -> list[dict]:
@@ -421,7 +444,9 @@ class ToolRegistry:
         else:
             reason = str(payload or "")
             decision = (tool_history.REFUSED
-                        if reason in REFUSAL_REASONS or reason.startswith("approval-")
+                        if (reason in REFUSAL_REASONS
+                            or reason.startswith("approval-")
+                            or reason.startswith(sandbox.CODE_PREFIX))
                         else tool_history.FAILED)
             fault = fault_class(reason)
         tool_history.record(
@@ -486,6 +511,17 @@ class ToolRegistry:
         if errors:
             return _refuse(name, "invalid-arguments", source=tool.source,
                            args=args, path=receipts, detail="; ".join(errors[:4]))
+
+        # The sandbox runs before an approval token is checked, so a refused
+        # path or connection never spends one and never reaches the handler.
+        # A tool that touches nothing declares no access and is unaffected.
+        if tool.filesystem is not None or tool.network is not None:
+            reason = sandbox.enforce(self.sandbox, filesystem=tool.filesystem,
+                                     network=tool.network, args=args)
+            if reason:
+                return _refuse(name, reason, source=tool.source,
+                               args=args, path=receipts,
+                               detail="sandbox refused before execution")
 
         if tool.consequential:
             try:
@@ -620,8 +656,20 @@ def _echo(args: dict):
     return {"echo": str(args.get("text", ""))}
 
 
+#: Bounded so a tool call cannot read a multi-gigabyte file into memory.
+MAX_READ_BYTES = 1024 * 1024
+
+
+def _read_text(args: dict):
+    """Read a text file; the sandbox has already confined its path."""
+    path = Path(str(args.get("path", "")))
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        return {"path": str(path), "text": handle.read(MAX_READ_BYTES)}
+
+
 DEFAULT_HANDLERS = {
     "echo": _echo,
+    "files.read_text": _read_text,
 }
 
 

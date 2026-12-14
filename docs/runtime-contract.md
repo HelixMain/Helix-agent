@@ -430,6 +430,68 @@ or the log becomes a rumour. Two cases fixed here and worth remembering:
 The rule when adding a refusal or a summary: name the cause a reader can act on,
 and never let a green word cover two different situations.
 
+## Execution sandbox (filesystem and network)
+
+Tools run **in-process**, but a tool that declares runtime access is confined
+before its handler runs. The policy lives in the same `tools.json` that
+declares tools, so no code edit is needed:
+
+```json
+{
+  "sandbox": {
+    "fs_roots": ["/var/lib/helix-agent/workspace"],
+    "network": {"default": "deny", "allow": ["127.0.0.1:8080"]}
+  }
+}
+```
+
+A tool opts into confinement by declaring what it touches:
+
+```json
+"files.read_text": {"filesystem": {"access": "read", "paths": ["path"]}}
+"net.probe":       {"network": {"host": "host", "port": "port"}}
+```
+
+Filesystem rules, checked after argument validation and **before** an approval
+token is spent or a handler runs:
+
+| Rule | Refusal code |
+|---|---|
+| no `sandbox` block for a tool that declares access | `sandbox-policy-missing` |
+| policy is not an object, or a field is unusable | `sandbox-config-invalid:<field>` |
+| path climbs with `..` (including `..\\` on POSIX) | `sandbox-path-traversal` |
+| relative path with no root to anchor to | `sandbox-path-relative` |
+| absolute path outside every root | `sandbox-path-outside-root` |
+| literal path inside a root, realpath outside it (symlink) | `sandbox-path-symlink-escape` |
+
+Network egress is deny-by-default and admits only an `host:port` on the
+allow-list. A refused connection is a named code (`sandbox-egress-denied`,
+`sandbox-egress-no-allowlist`, `sandbox-network-policy-missing`,
+`sandbox-egress-invalid`), never a generic socket error, and the handler never
+opens a socket. A policy change on disk takes effect on `registry.reload()`
+without a restart.
+
+Every sandbox refusal writes a receipt (tool, reason, argument digest), is
+logged at ERROR, and is classified `refused`, so it is never retried.
+
+**Honest limits.** This is in-process confinement, not an OS jail. It stops
+argument-driven escapes through the tool gate. It does **not** stop a handler
+that ignores its arguments and opens a hard-coded path, a subprocess started
+by a handler (it inherits this process's filesystem and network rights), or a
+malicious MCP server on the far side. There is no seccomp, chroot or container
+boundary on this host.
+
+## Alerts are log-only
+
+`ALERT` lines are written with `log.error` and nothing else. No external
+pager, webhook or chat transport is wired in; until an operator attaches a log
+shipper, "we alerted" means the line is in the log. A configured alert sink
+(`alerts.AlertSink`) accepts only named structured fields (task hash, reason
+code, cap, tool name, count, timestamp). It **refuses** a DM body or any
+free-text field (`body`, `text`, `content`, `prompt`, `reply`, a transcript, a
+value long enough to carry text) as `alert-body-refused:free-text`, so an
+alert can name *what* happened but never echo the model's or a user's words.
+
 ## OMO/OpenBot emitted names — mismatch list (for Bino to route)
 
 Wired as fallbacks in helix-agent:
