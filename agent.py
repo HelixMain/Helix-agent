@@ -23,6 +23,7 @@ import websockets
 import minipae
 
 import helix_runtime as runtime
+import agent_messaging as messaging
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
@@ -682,6 +683,51 @@ def handle_call_signal(sender_pubkey: str, signal: dict) -> str:
             "Text chat is available. How can I help?")
 
 
+async def handle_agent_message(sender_pubkey: str, message: dict, event: dict) -> str:
+    """Reply to an inbound agent-to-agent turn (Wave 2, section 6).
+
+    Rides the existing DM path — same relay event, same dedup store, same
+    bounded dispatch — but the thread lives in the durable local journal
+    under one pair-derived conversation id, so the same conversation
+    continues after a process restart. A peer cannot retarget the thread:
+    the envelope's conversation id must match this pair.
+    """
+    conversation = messaging.conversation_id(PUB_HEX, sender_pubkey)
+    if message.get("conversation") != conversation:
+        log.warning("Agent message with foreign conversation id from %s... — skipping",
+                    (sender_pubkey or "?")[:12])
+        return ""
+    budget = runtime.TaskBudget(
+        runtime.short_id(event.get("id") or ""),
+        "a2a",
+        conversation=conversation,
+        identity_hash=identity_hash(),
+    )
+    history = HISTORY_PATH or None
+    try:
+        budget.step("model")
+        messaging.record_turn(conversation, "user", message["text"], path=history)
+        messages = messaging.conversation_context(
+            conversation, path=history, limit=CONTEXT_TURNS)
+        reply = await asyncio.wait_for(call_llm(messages), timeout=budget.remaining())
+        messaging.record_turn(conversation, "assistant", reply, path=history)
+    except asyncio.TimeoutError:
+        budget.finish("time_cap", "model call exceeded task time limit")
+        log.error("ALERT: a2a task %s hit its time cap (%ds)", budget.task_id, budget.max_seconds)
+        return cap_reply("time", budget)
+    except runtime.CapExceeded as exc:
+        budget.finish_from_error(exc)
+        log.error("ALERT: a2a task %s hit its %s cap", budget.task_id, exc.cap)
+        return cap_reply(exc.cap, budget)
+    except Exception as exc:
+        budget.finish("error", type(exc).__name__)
+        raise
+    budget.finish("completed", "agent message")
+    log.info("Agent message from %s... answered (%d chars)",
+             (sender_pubkey or "?")[:12], len(reply))
+    return reply
+
+
 def cap_reply(cap: str, budget) -> str:
     """Plain-language stop message for a task that hit an execution cap."""
     if cap == "time":
@@ -896,9 +942,14 @@ async def handle_event(ws, event: dict):
     # separately; ordinary chat (including mentioning a voice call)
     # falls through to the LLM path below.
     signal = parse_call_signal(plaintext)
+    a2a_message = None if signal is not None else messaging.parse_agent_message(plaintext)
     if signal is not None:
         reply_text = handle_call_signal(real_sender, signal)
         log.info("Call-signal path (via DM) — type=%s call_id=%s", signal["type"], signal.get("call_id"))
+    elif a2a_message is not None:
+        # Agent-to-agent turn: authenticated sender, same dedup/queue path,
+        # durable thread keyed by the pair of pubkeys.
+        reply_text = await handle_agent_message(real_sender, a2a_message, event)
     else:
         # Execution limits (Wave 1): one DM event is one task. The budget
         # counts the model action and bounds the await; whatever way it
