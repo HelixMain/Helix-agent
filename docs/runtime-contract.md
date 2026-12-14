@@ -464,3 +464,10 @@ next candidate is tried; when none honours it, the refusal is
 `PORT_UNSUPPORTED_CAPABILITY` with the reason. A capability with no check here
 is `capability_unverifiable` and is refused, never assumed. `chat_completion`
 asks for `llm.chat`; `call_llm(capability="llm.json")` asks for JSON.
+
+### Subscriptions
+
+`subscriptions` is read and validated (id, label, price_usd, credential_ref,
+enabled) and never used to choose a provider, cap a call, or bill anything.
+Billing is out of scope for this runtime: it has no quota source and no way to
+verify a price. See `docs/registry-config.md`.

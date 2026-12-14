@@ -367,6 +367,15 @@ class Registry:
         return slot
 
     def subscriptions(self) -> list:
+        """The tenant's subscriptions, validated and carried.
+
+        Scope boundary: this runtime *reads* subscriptions so a dashboard
+        payload round-trips and a malformed one is refused, but it does not
+        bill, meter, or select a provider by plan. It never sees an invoice
+        and cannot check a price, so making billing decisions here would be
+        guessing with someone's money. Provider choice comes from the slot
+        and nowhere else; see docs/registry-config.md.
+        """
         raw = self.data.get("subscriptions")
         if raw is None:
             return []

@@ -277,3 +277,31 @@ contacted (no credential, a local adapter, a role another runtime serves).
 The report separates `ok` ("nothing failed") from `complete` ("everything was
 checked"), so a deployment of skips cannot read as verified. Exit `0`
 verified, `1` failed, `3` not verified. See `docs/runtime-contract.md`.
+
+## Subscriptions: read, validated, not billed
+
+A canonical document may carry `subscriptions` (`id`, `label`, `price_usd`,
+`credential_ref`, `enabled`). This runtime **reads and validates** them, so a
+dashboard payload round-trips and a malformed entry is refused
+(`registry-invalid`, or `unknown-field` for a field nobody knows), and so an
+operator can inspect what a tenant is meant to have.
+
+Billing and selection are **out of scope here, deliberately**:
+
+| In scope | Out of scope |
+| --- | --- |
+| Parse and validate each subscription | Charging, metering, invoicing |
+| Carry `enabled` and normalise `credential_ref` | Deciding a provider by plan or price |
+| Refuse a malformed or unknown field | Treating a subscription as a provider or fallback |
+
+The reason is not laziness: this runtime never sees an invoice and cannot
+check a price or a quota, so a billing decision here would be a guess with
+someone's money. Provider choice comes from the slot and nowhere else. Two
+tests hold that line — `test_a_subscription_never_influences_provider_selection`
+and `test_subscriptions_are_read_without_becoming_a_fallback` — so a future
+change that quietly makes a plan select a provider has to change this table
+and the contract with it.
+
+If billing ever belongs here, the missing pieces are a quota source, a price
+the runtime can verify, and a contract field saying which subscription a
+request is charged to.

@@ -342,6 +342,53 @@ class RegistrySelectionTests(unittest.TestCase):
         order = [c["model"] for c in select_.candidates(loaded.slot("llm"))]
         self.assertEqual(order, ["small", "big", "spare"])
 
+    def test_a_subscription_never_influences_provider_selection(self):
+        """Billing is out of scope, and this test is the guard rail for that."""
+        doc = {
+            "schema": "helix.provider-registry/1",
+            "providers": {"llm": {
+                "adapter": "openai-compatible",
+                "base_url": "https://api.example/v1",
+                "model": "slot-model",
+                "credential_ref": "env:%s" % KEY_ENV,
+            }},
+            "subscriptions": [
+                {"id": "gold", "label": "Gold", "price_usd": 99,
+                 "credential_ref": "env:SUBSCRIPTION_KEY_NOT_USED"},
+                {"id": "expired", "credential_ref": "env:OTHER_KEY",
+                 "enabled": False},
+            ],
+        }
+        loaded = self.write(doc)
+        chosen = select_.select(loaded.slot("llm"))
+        self.assertEqual(chosen["model"], "slot-model")
+        # The slot's reference is what a call would resolve, never a plan's.
+        self.assertEqual(chosen["credential_ref"], {"kind": "env", "name": KEY_ENV})
+        self.assertNotIn("SUBSCRIPTION_KEY_NOT_USED",
+                         json.dumps(chosen))
+        # A subscription is not a provider: no extra candidates appear.
+        self.assertEqual([c["model"] for c in select_.candidates(loaded.slot("llm"))],
+                         ["slot-model"])
+        # And a disabled one is carried, not silently promoted to a provider.
+        self.assertEqual([s["id"] for s in loaded.subscriptions()],
+                         ["gold", "expired"])
+        self.assertFalse(loaded.subscriptions()[1]["enabled"])
+
+    def test_subscriptions_are_read_without_becoming_a_fallback(self):
+        loaded = self.write({
+            "schema": "helix.provider-registry/1",
+            "providers": {"llm": {"adapter": "openai-compatible",
+                                  "base_url": "https://api.example/v1",
+                                  "model": "only-model",
+                                  "capabilities": [],
+                                  "credential_ref": "env:%s" % KEY_ENV}},
+            "subscriptions": [{"id": "sole", "credential_ref": "env:%s" % KEY_ENV}],
+        })
+        # A slot that serves nothing still refuses; the subscription does not
+        # quietly become a provider that can.
+        with self.assertRaises(select_.SelectionError):
+            select_.select(loaded.slot("llm"), "llm.chat")
+
     def test_capabilities_from_the_document_gate_selection(self):
         loaded = self.write({
             "schema": "helix.provider-registry/1",
