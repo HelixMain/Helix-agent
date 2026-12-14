@@ -5,12 +5,12 @@ from one layered JSON document, found at `HELIX_PROVIDER_REGISTRY` (wins),
 else `HELIX_CONFIG`, else `<state dir>/registry.json`. No secret values live
 in it — only references.
 
-**Status: aligned to the OMO provider-registry contract (`e01d7a0`,
-`agent-os/contracts/provider-registry.md`).** The contract document itself
-is not present in this repo or on this machine, so this file records the
-field rules as delivered by Bino plus how this runtime reads them. Ask Bino
-for the document in `Shared/Transfers` if a field below ever disagrees with
-it: alignment is then a loader change, not a second format.
+**Status: read against the canonical document, not a description of it.**
+Both files were read on 2025-12-14 from
+`Shared/Transfers/helix-agent-contracts/provider-registry.md` and
+`provider-registry.schema.json` (`helix.provider-registry/1`), and the loader
+was changed where it diverged (see "Divergences found and fixed" below).
+The schema is the authority for key names; the prose is not.
 
 ## Document (layered)
 
@@ -47,6 +47,73 @@ Path precedence (first set wins):
 
 A flat document (no layer keys) is still valid and is read as the tenant
 layer.
+
+### Canonical document (`helix.provider-registry/1`)
+
+A document carrying `"schema": "helix.provider-registry/1"` is read as the
+canonical shape and bypasses the local layer keys:
+
+```json
+{
+  "schema": "helix.provider-registry/1",
+  "tenant": "acme",
+  "providers": {
+    "llm": {
+      "adapter": "openai-compatible",
+      "base_url": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat",
+      "tiers": {"flash": "deepseek-chat", "pro": "deepseek-reasoner"},
+      "tier": "flash",
+      "fallback": ["deepseek-reasoner", {"model": "deepseek-chat", "enabled": false}],
+      "credential_ref": "env:LLM_API_KEY",
+      "enabled": true,
+      "capabilities": ["llm.chat"],
+      "max_output_tokens": 8192,
+      "timeout_sec": 60,
+      "health": {"path": "/models", "expect_status": 200}
+    }
+  },
+  "scopes": {"sales": {"llm": {"adapter": "openai-compatible"}}},
+  "subscriptions": [{"id": "sub-1", "credential_ref": "env:SUB_KEY"}],
+  "memory": {"scope": "private", "namespace": "acme", "retention": "ttl:2h"}
+}
+```
+
+In the canonical shape this runtime:
+
+- reads its model from the **`llm` slot** (`providers.llm`, overridden by
+  the last aspect scope that names `llm`);
+- **fails closed on unknown fields** at every level (`unknown-field`),
+  because an ignored `enabled: false` or `memory.scope` is a bill or a leak;
+- refuses a `schema` it does not speak (`schema-mismatch`);
+- refuses a role outside the canonical closed table (`role-unknown`, a typo
+  like `speach_tts`), but **carries** a known role this runtime does not
+  serve (`image`, `telephony`, …) because the account file is shared. Only
+  selection refuses those (`role-not-served`);
+- resolves `tier` through `tiers` (declared order is promotion order); a
+  tier the slot does not declare is `model-missing`, never a silent default;
+- normalises fallbacks (string or object, with `enabled`, `capabilities`,
+  `tier`) and keeps declared order;
+- reads the per-slot `health` block, defaulting to `GET {base_url}/models`
+  with a bearer token;
+- accepts `subscriptions` (validated, carried, never selected here).
+
+### Divergences found and fixed (2025-12-14)
+
+| Canonical | helix-agent before | Now |
+| --- | --- | --- |
+| `schema` const id, required | not read at all | validated (`schema-mismatch`) |
+| unknown fields refused at every level | ignored | `unknown-field` |
+| slots at `providers.<role>` | `providers.<id>` + `model.provider` | canonical slot read; local shape still read |
+| `tiers` is an object mapping | list/string only | object mapping, order kept, `tier` resolved |
+| `fallback` (singular) | `fallbacks` only | both accepted |
+| `retention` is `keep|session|ttl:N[smhd]` | `retention_turns` only | both; string parsed |
+| `scopes` is `{aspect: {role: slot}}` | `{role: slot}` (local role layer) | canonical shape read as aspects, local shape unchanged |
+| `tenant` is a string id | also used as a layer name | string id read as id; a dict is a layer |
+| `derived` object uses `id` | `name` only | both |
+| `secret://…` is a store lookup | mapped to an env var name | carried as `kind: "secret"`, refused at resolution by name (no store client) |
+| `memory.scope` + `namespace` required | optional with defaults | required in a canonical document |
+| `subscriptions` | ignored | validated and carried |
 
 ## Contract field rules
 

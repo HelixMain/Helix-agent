@@ -520,6 +520,32 @@ class IdentitySurfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first["identity_hash"], sid["identity_hash"])
 
 
+def canonical_doc(**overrides):
+    """A document shaped exactly like provider-registry.schema.json."""
+    doc = {
+        "schema": "helix.provider-registry/1",
+        "tenant": "acme",
+        "providers": {
+            "llm": {
+                "adapter": "openai-compatible",
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "tiers": {"flash": "deepseek-chat", "pro": "deepseek-reasoner"},
+                "fallback": [
+                    {"model": "deepseek-reasoner", "tier": "pro",
+                     "capabilities": ["llm.chat"]},
+                    {"model": "deepseek-chat", "enabled": False},
+                ],
+                "credential_ref": "env:%s" % KEY_ENV,
+                "max_output_tokens": 8192,
+                "timeout_sec": 60,
+            }
+        },
+    }
+    doc.update(overrides)
+    return doc
+
+
 class _FakeWS:
     def __init__(self):
         self.sent = []
@@ -642,8 +668,9 @@ class RegistryContractTests(unittest.TestCase):
         doc = registry_doc()
         doc["model"]["fallbacks"] = ["backup-model", {"model": "third", "tier": "free"}]
         config = self.load(doc).model_config()
-        self.assertEqual(config["fallbacks"],
-                         [{"model": "backup-model"}, {"model": "third", "tier": "free"}])
+        self.assertEqual([entry["model"] for entry in config["fallbacks"]],
+                         ["backup-model", "third"])
+        self.assertEqual(config["fallbacks"][1]["tier"], "free")
 
     def test_tier_singular_is_accepted(self):
         doc = registry_doc()
@@ -661,7 +688,7 @@ class RegistryContractTests(unittest.TestCase):
     def test_credential_reference_spellings(self):
         cases = [
             ("env:%s" % KEY_ENV, {"kind": "env", "name": KEY_ENV}),
-            ("secret://%s" % KEY_ENV, {"kind": "env", "name": KEY_ENV}),
+            ("secret://%s" % KEY_ENV, {"kind": "secret", "name": KEY_ENV}),
             ("file:/tmp/key", {"kind": "file", "path": "/tmp/key"}),
             ("derived:hub-key", {"kind": "derived", "name": "hub-key"}),
             ({"name": KEY_ENV}, {"kind": "env", "name": KEY_ENV}),
@@ -686,6 +713,193 @@ class RegistryContractTests(unittest.TestCase):
         ok = registry_doc()
         ok["providers"]["local"]["api_key"] = "env:%s" % KEY_ENV
         self.assertEqual(self.load(ok).model_config()["provider_id"], "local")
+
+    # -- canonical document (helix.provider-registry/1) -------------------
+    def test_canonical_document_reads_the_llm_slot(self):
+        doc = canonical_doc()
+        loaded = self.load(doc)
+        self.assertTrue(loaded.canonical)
+        config = loaded.model_config()
+        self.assertEqual(config["model"], "deepseek-chat")
+        self.assertEqual(config["provider_kind"], "openai-compatible")
+        self.assertEqual(config["base_url"], "https://api.deepseek.com/v1")
+        self.assertEqual(config["tiers"], ["flash", "pro"])
+
+    def test_canonical_slot_probes_default_to_models_endpoint(self):
+        health = self.load(canonical_doc()).slot("llm")["health"]
+        self.assertEqual((health["path"], health["method"], health["auth"]),
+                         ("/models", "GET", "bearer"))
+        self.assertEqual(health["source"], "default")
+
+    def test_unknown_field_is_refused_everywhere(self):
+        top = canonical_doc()
+        top["sixty"] = 1
+        with self.assertRaises(registry.UnknownField) as ctx:
+            self.load(top)
+        self.assertEqual(ctx.exception.code, "unknown-field")
+
+        slot = canonical_doc()
+        slot["providers"]["llm"]["max_tokens"] = 10
+        with self.assertRaises(registry.UnknownField):
+            self.load(slot)
+
+        health = canonical_doc()
+        health["providers"]["llm"]["health"] = {"path": "/models", "retries": 2}
+        with self.assertRaises(registry.UnknownField):
+            self.load(health)
+
+        sub = canonical_doc()
+        sub["subscriptions"] = [{"id": "s1", "credential_ref": "env:KEY",
+                                 "discount": 2}]
+        with self.assertRaises(registry.UnknownField):
+            self.load(sub)
+
+    def test_schema_id_is_enforced(self):
+        doc = canonical_doc()
+        doc["schema"] = "helix.provider-registry/2"
+        with self.assertRaises(registry.SchemaMismatch) as ctx:
+            self.load(doc)
+        self.assertEqual(ctx.exception.code, "schema-mismatch")
+
+    def test_unknown_role_is_refused_but_unserved_known_role_is_carried(self):
+        typo = canonical_doc()
+        typo["providers"]["speach_tts"] = dict(typo["providers"]["llm"])
+        with self.assertRaises(registry.RoleUnknown) as ctx:
+            self.load(typo)
+        self.assertEqual(ctx.exception.code, "role-unknown")
+        self.assertIn("speach_tts", str(ctx.exception))
+
+        shared = canonical_doc()
+        shared["providers"]["image"] = dict(shared["providers"]["llm"],
+                                            model="an-image-model")
+        loaded = self.load(shared)
+        self.assertEqual(loaded.slots()["image"]["model"], "an-image-model")
+        # Carried, never selectable by this runtime.
+        with self.assertRaises(registry.RoleNotServed):
+            loaded.slot("image")
+        self.assertEqual(loaded.model_config()["role"], "llm")
+
+    def test_aspect_scope_overrides_the_provider_slot(self):
+        doc = canonical_doc()
+        doc["scopes"] = {"sales": {"llm": {"adapter": "openai-compatible",
+                                           "base_url": "https://api.example/v1",
+                                           "model": "sales-model",
+                                           "credential_ref": "env:%s" % KEY_ENV}}}
+        config = self.load(doc).model_config()
+        self.assertEqual(config["model"], "sales-model")
+        self.assertEqual(config["base_url"], "https://api.example/v1")
+
+    def test_tier_resolution_and_refusals(self):
+        doc = canonical_doc()
+        doc["providers"]["llm"]["tier"] = "flash"
+        self.assertEqual(self.load(doc).model_config()["model"], "deepseek-chat")
+
+        missing = canonical_doc()
+        missing["providers"]["llm"]["tier"] = "turbo"
+        with self.assertRaises(registry.ModelNotConfigured) as ctx:
+            self.load(missing).model_config()
+        self.assertIn("turbo", str(ctx.exception))
+
+        clash = canonical_doc()
+        clash["providers"]["llm"]["tier"] = "pro"
+        with self.assertRaises(registry.ModelNotConfigured):
+            self.load(clash).model_config()
+
+    def test_tier_alone_names_the_model(self):
+        doc = canonical_doc()
+        del doc["providers"]["llm"]["model"]
+        doc["providers"]["llm"]["tier"] = "pro"
+        self.assertEqual(self.load(doc).model_config()["model"],
+                         "deepseek-reasoner")
+
+    def test_fallbacks_carry_enabled_and_capabilities(self):
+        slot = self.load(canonical_doc()).slot("llm")
+        self.assertEqual([entry["model"] for entry in slot["fallback"]],
+                         ["deepseek-reasoner", "deepseek-chat"])
+        self.assertFalse(slot["fallback"][1]["enabled"])
+        self.assertEqual(slot["fallback"][0]["capabilities"], ["llm.chat"])
+        self.assertEqual(slot["fallback"][0]["tier"], "pro")
+
+    def test_capabilities_grammar_and_empty_list(self):
+        bad = canonical_doc()
+        bad["providers"]["llm"]["capabilities"] = ["LLM Chat"]
+        with self.assertRaises(registry.RegistryInvalid):
+            self.load(bad)
+        empty = canonical_doc()
+        empty["providers"]["llm"]["capabilities"] = []
+        self.assertEqual(self.load(empty).slot("llm")["capabilities"], [])
+        absent = self.load(canonical_doc()).slot("llm")
+        self.assertIsNone(absent["capabilities"])
+
+    def test_disabled_slot_is_carried_not_hidden(self):
+        doc = canonical_doc()
+        doc["providers"]["llm"]["enabled"] = False
+        loaded = self.load(doc)
+        self.assertFalse(loaded.slot("llm")["enabled"])
+        with self.assertRaises(registry.ProviderNotConfigured):
+            loaded.model_config()
+
+    def test_health_block_overrides_the_default_probe(self):
+        doc = canonical_doc()
+        doc["providers"]["llm"]["health"] = {"path": "/v1/ping", "method": "HEAD",
+                                             "expect_status": [200, 204],
+                                             "auth": "none"}
+        health = self.load(doc).slot("llm")["health"]
+        self.assertEqual(health["path"], "/v1/ping")
+        self.assertEqual(health["method"], "HEAD")
+        self.assertEqual(health["expect_status"], (200, 204))
+        self.assertEqual(health["auth"], "none")
+
+        relative = canonical_doc()
+        relative["providers"]["llm"]["health"] = {"path": "models"}
+        with self.assertRaises(registry.RegistryInvalid):
+            self.load(relative)
+
+    def test_derived_object_uses_id_and_secret_stays_a_store_ref(self):
+        doc = canonical_doc()
+        doc["providers"]["llm"]["credential_ref"] = {"kind": "derived",
+                                                     "id": "acp-session"}
+        ref = self.load(doc).model_config()["credential_ref"]
+        self.assertEqual(ref, {"kind": "derived", "name": "acp-session"})
+
+        store = canonical_doc()
+        store["providers"]["llm"]["credential_ref"] = "secret://llm/deepseek#api_key"
+        ref = self.load(store).model_config()["credential_ref"]
+        self.assertEqual(ref["kind"], "secret")
+        with self.assertRaises(registry.CredentialUnresolved) as ctx:
+            registry.resolve_credential(ref)
+        self.assertIn("secret-store", str(ctx.exception))
+
+    def test_subscriptions_are_read_and_validated(self):
+        doc = canonical_doc()
+        doc["subscriptions"] = [{"id": "sub-1", "label": "Starter",
+                                 "price_usd": 29, "credential_ref": "env:%s" % KEY_ENV}]
+        subs = self.load(doc).subscriptions()
+        self.assertEqual(subs[0]["id"], "sub-1")
+        self.assertEqual(subs[0]["credential_ref"], {"kind": "env", "name": KEY_ENV})
+
+        broken = canonical_doc()
+        broken["subscriptions"] = [{"id": "sub-1"}]
+        with self.assertRaises(registry.RegistryInvalid):
+            self.load(broken)
+
+    def test_canonical_memory_block(self):
+        doc = canonical_doc()
+        doc["memory"] = {"scope": "private", "namespace": "acme-dental",
+                         "retention": "ttl:2h", "adapter": "sqlite"}
+        settings = self.load(doc).memory_settings("card-1", "card/card-1")
+        self.assertEqual(settings["namespace"], "acme-dental")
+        self.assertEqual(settings["retention"], "ttl:2h")
+        self.assertEqual(settings["retention_turns"], 2)
+        self.assertEqual(settings["adapter"], "sqlite")
+
+        for broken in ({"scope": "private"},
+                       {"scope": "private", "namespace": "x", "retention": "forever"},
+                       {"scope": "private", "namespace": "x", "ttl_hours": 2}):
+            doc = canonical_doc()
+            doc["memory"] = broken
+            with self.assertRaises(registry.RegistryError):
+                self.load(doc).memory_settings("card-1", "card/card-1")
 
     def test_health_and_memory_blocks_are_optional(self):
         base = self.load(registry_doc())

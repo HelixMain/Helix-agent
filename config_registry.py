@@ -51,9 +51,29 @@ from pathlib import Path
 
 import helix_runtime as runtime
 
+SCHEMA_ID = "helix.provider-registry/1"
 CONFIG_VERSION = 1
 PUBLIC_SCOPE_NAMESPACE = "public"
 SUPPORTED_ADAPTERS = frozenset({"openai-compatible"})
+# The canonical closed role table (contract "Roles"). Knowing a role is not
+# serving it: the account file is shared, so a known role another runtime
+# serves is carried here and never selected by this one.
+KNOWN_ROLES = ("llm", "image", "video", "jingle", "speech_tts", "speech_stt",
+               "embeddings", "memory", "telephony")
+# The jobs this runtime can actually run. Local, never in the shared schema.
+SERVED_JOB_ROLES = frozenset({"llm"})
+CANONICAL_TOP_KEYS = frozenset({"schema", "tenant", "providers", "scopes",
+                                "subscriptions", "memory"})
+SLOT_KEYS = frozenset({"adapter", "kind", "base_url", "model", "tier", "tiers",
+                       "fallback", "credential_ref", "relays", "bridge",
+                       "enabled", "capabilities", "max_output_tokens",
+                       "timeout_sec", "health"})
+HEALTH_KEYS = frozenset({"path", "method", "expect_status", "auth"})
+MEMORY_KEYS = frozenset({"scope", "namespace", "retention", "adapter"})
+SUBSCRIPTION_KEYS = frozenset({"id", "label", "price_usd", "credential_ref",
+                               "enabled"})
+RETENTION_RE = re.compile(r"^(keep|session|ttl:[1-9][0-9]*[smhd])$")
+CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$")
 DEFAULT_RETENTION_TURNS = 20
 DEFAULT_MAX_OUTPUT_TOKENS = 500
 DEFAULT_TIMEOUT_SEC = 30
@@ -121,6 +141,22 @@ class InlineSecretRefused(RegistryInvalid):
 
 class MemoryScopeConflict(RegistryError):
     code = "memory-scope-conflict"
+
+
+class UnknownField(RegistryInvalid):
+    """Fail closed: a field this reader does not know is refused, not ignored."""
+
+    code = "unknown-field"
+
+
+class SchemaMismatch(RegistryInvalid):
+    code = "schema-mismatch"
+
+
+class RoleUnknown(RegistryError):
+    """A role outside the canonical closed table (a typo, in practice)."""
+
+    code = "role-unknown"
 
 
 # ── Loading ─────────────────────────────────────────────────────────────────
@@ -195,6 +231,20 @@ def _refuse_inline_secrets(value, path: str = "") -> None:
             _refuse_inline_secrets(item, "%s[%d]" % (path, index))
 
 
+def _adapter_of(slot: dict, where: str) -> str:
+    """``adapter`` canonical, ``kind`` an alias; disagreeing is a refusal."""
+    adapter = slot.get("adapter")
+    kind = slot.get("kind")
+    if adapter is not None and kind is not None and adapter != kind:
+        raise AdapterConflict(
+            "%s names adapter %r and kind %r; they must agree"
+            % (where, adapter, kind))
+    value = adapter if adapter is not None else kind
+    if not isinstance(value, str) or not value.strip():
+        raise RegistryInvalid("%s has no adapter" % where)
+    return value.strip()
+
+
 def _deep_merge(base, overlay):
     if isinstance(base, dict) and isinstance(overlay, dict):
         merged = dict(base)
@@ -210,15 +260,142 @@ class Registry:
     def __init__(self, data: dict, *, path: Path | str = ""):
         self.data = data
         self.path = str(path)
+        self.canonical = "schema" in data or (
+            isinstance(data.get("providers"), dict)
+            and any(str(name) in KNOWN_ROLES for name in data["providers"]))
+        if self.canonical:
+            self._validate_canonical()
         version = data.get("v", CONFIG_VERSION)
         if version != CONFIG_VERSION:
             raise RegistryInvalid("unsupported registry version %r" % (version,))
         self._flat = {key: value for key, value in data.items()
                       if key not in LAYER_KEYS}
-        self._roles = data.get("roles", data.get("scopes"))
-        if self._roles is not None and not isinstance(self._roles, dict):
-            raise RegistryInvalid("roles/scopes must be an object")
-        self._check_served_roles()
+        if self.canonical:
+            # Canonical ``scopes`` are per-aspect role overrides, not this
+            # runtime's role layer; there is nothing to select here.
+            self._roles = None
+        else:
+            self._roles = data.get("roles", data.get("scopes"))
+            if self._roles is not None and not isinstance(self._roles, dict):
+                raise RegistryInvalid("roles/scopes must be an object")
+            self._check_served_roles()
+
+    # -- canonical document (helix.provider-registry/1) --------------------
+    def _validate_canonical(self) -> None:
+        """Fail closed on every level the schema closes."""
+        schema = self.data.get("schema")
+        if schema is not None and schema != SCHEMA_ID:
+            raise SchemaMismatch("schema is %r, this reader speaks %r"
+                                 % (schema, SCHEMA_ID))
+        unknown = sorted(str(key) for key in self.data
+                         if key not in CANONICAL_TOP_KEYS and key not in LAYER_KEYS)
+        if unknown:
+            raise UnknownField("unknown top-level field(s): %s" % ", ".join(unknown))
+        tenant = self.data.get("tenant")
+        if tenant is not None and not isinstance(tenant, str):
+            raise RegistryInvalid("tenant must be a string or null")
+        providers = self.data.get("providers")
+        if providers is not None and not isinstance(providers, dict):
+            raise RegistryInvalid("providers must be an object")
+        # A role outside the canonical table is a refusal; a known role this
+        # runtime does not serve is carried (the account file is shared).
+        for role in providers or {}:
+            if str(role) not in KNOWN_ROLES:
+                raise RoleUnknown(
+                    "providers names unknown role %r (known: %s)"
+                    % (role, ", ".join(KNOWN_ROLES)))
+        scopes = self.data.get("scopes")
+        if scopes is not None:
+            if not isinstance(scopes, dict):
+                raise RegistryInvalid("scopes must be an object")
+            for aspect, roles in scopes.items():
+                if not isinstance(roles, dict):
+                    raise RegistryInvalid("scopes.%s must be an object" % aspect)
+                for role in roles:
+                    if str(role) not in KNOWN_ROLES:
+                        raise RoleUnknown(
+                            "scopes.%s names unknown role %r" % (aspect, role))
+        self.subscriptions()  # validated on read, refused if malformed
+        # Structure is checked at load for every slot, including roles another
+        # runtime serves: only "this runtime cannot serve it" is deferred to
+        # selection, never a malformed field.
+        for role, raw in (providers or {}).items():
+            try:
+                normalise_slot(str(role), raw, strict=False)
+            except (ProviderUnknownKind, ModelNotConfigured):
+                pass
+        for aspect, roles in (scopes or {}).items():
+            for role, raw in (roles or {}).items():
+                try:
+                    normalise_slot(str(role), raw, aspect=str(aspect), strict=False)
+                except (ProviderUnknownKind, ModelNotConfigured):
+                    pass
+
+    def slots(self) -> dict:
+        """Every normalised slot by role, including roles this runtime cannot
+        serve (the account file is shared; only selection refuses them)."""
+        out = {}
+        for role, raw in (self.data.get("providers") or {}).items():
+            if str(role) in KNOWN_ROLES:
+                out[str(role)] = normalise_slot(str(role), raw, strict=False)
+        for aspect, roles in (self.data.get("scopes") or {}).items():
+            for role, raw in (roles or {}).items():
+                if str(role) in KNOWN_ROLES:
+                    out[str(role)] = normalise_slot(str(role), raw,
+                                                    aspect=str(aspect),
+                                                    strict=False)
+        return out
+
+    def slot(self, role: str) -> dict:
+        """One selectable slot, or a named refusal. Never a default provider."""
+        slot = self.slots().get(role)
+        if slot is None:
+            raise ProviderNotConfigured("role %r has no slot in %s"
+                                        % (role, self.path or "registry"))
+        if role not in SERVED_JOB_ROLES:
+            raise RoleNotServed("role %r is known but not served by this runtime "
+                                "(served: %s)"
+                                % (role, ", ".join(sorted(SERVED_JOB_ROLES))))
+        if not slot["servable"]:
+            raise ProviderUnknownKind(
+                "%s adapter %r is not supported (known: %s)"
+                % (slot["where"], slot["adapter"],
+                   ", ".join(sorted(SUPPORTED_ADAPTERS))))
+        if not slot["model"]:
+            raise ModelNotConfigured("%s needs a model (or a tier that names one)"
+                                     % slot["where"])
+        return slot
+
+    def subscriptions(self) -> list:
+        raw = self.data.get("subscriptions")
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise RegistryInvalid("subscriptions must be a list")
+        out = []
+        for index, entry in enumerate(raw):
+            where = "subscriptions[%d]" % index
+            if not isinstance(entry, dict):
+                raise RegistryInvalid("%s must be an object" % where)
+            unknown = sorted(str(key) for key in entry
+                             if key not in SUBSCRIPTION_KEYS)
+            if unknown:
+                raise UnknownField("%s has unknown field(s): %s"
+                                   % (where, ", ".join(unknown)))
+            for required in ("id", "credential_ref"):
+                if not entry.get(required):
+                    raise RegistryInvalid("%s needs %s" % (where, required))
+            if not isinstance(entry["id"], str):
+                raise RegistryInvalid("%s.id must be a string" % where)
+            if isinstance(entry.get("price_usd"), bool) or not isinstance(
+                    entry.get("price_usd", 0), (int, float)):
+                raise RegistryInvalid("%s.price_usd must be a number" % where)
+            out.append({"id": entry["id"].strip(),
+                        "label": entry.get("label"),
+                        "price_usd": entry.get("price_usd"),
+                        "enabled": entry.get("enabled", True) is not False,
+                        "credential_ref": normalise_ref(entry["credential_ref"])})
+        return out
 
     # -- layers -----------------------------------------------------------
     def _check_served_roles(self) -> None:
@@ -235,6 +412,12 @@ class Registry:
                                   ", ".join(sorted(served_roles()))))
 
     def _selected_role_name(self) -> str:
+        if self.canonical:
+            # The job this runtime serves; the canonical document has no
+            # runtime identity field and must not need one.
+            if "llm" not in SERVED_JOB_ROLES:
+                raise RoleNotServed("this runtime does not serve the llm role")
+            return "llm"
         agent = self._flat.get("agent")
         role = agent.get("role") if isinstance(agent, dict) else None
         if isinstance(role, str) and role.strip():
@@ -252,6 +435,10 @@ class Registry:
 
     def merged(self) -> dict:
         """The layered view for the selected role."""
+        if self.canonical:
+            view = dict(self.data)
+            view["agent"] = {"role": self._selected_role_name()}
+            return view
         merged = {}
         for layer_name in ("shipped_defaults", "defaults", "account", "tenant"):
             layer = self.data.get(layer_name)
@@ -276,16 +463,7 @@ class Registry:
     # -- adapters ---------------------------------------------------------
     @staticmethod
     def _adapter_of(slot: dict, where: str) -> str:
-        adapter = slot.get("adapter")
-        kind = slot.get("kind")
-        if adapter is not None and kind is not None and adapter != kind:
-            raise AdapterConflict(
-                "%s names adapter %r and kind %r; they must agree"
-                % (where, adapter, kind))
-        value = adapter if adapter is not None else kind
-        if not isinstance(value, str) or not value.strip():
-            raise RegistryInvalid("%s has no adapter" % where)
-        return value.strip()
+        return _adapter_of(slot, where)
 
     # -- providers --------------------------------------------------------
     def providers(self) -> dict:
@@ -312,6 +490,8 @@ class Registry:
 
     def model_config(self) -> dict:
         """Effective model settings for the selected role."""
+        if self.canonical:
+            return self._model_from_slot()
         merged = self.merged()
         model = merged.get("model")
         if not isinstance(model, dict):
@@ -354,21 +534,65 @@ class Registry:
             "credential_ref": ref,
             # Accepted, normalised, and carried for a later failover picker.
             "fallbacks": normalise_fallbacks(model.get("fallbacks")),
-            "tiers": normalise_tiers(model),
+            "tiers": [item["tier"] or item["model"]
+                      for item in normalise_tiers(model)],
             "limits": {"max_output_tokens": int(max_output),
                        "timeout_sec": float(timeout)},
             "health": merged.get("health") if isinstance(merged.get("health"), dict) else {},
         }
 
+    def _model_from_slot(self) -> dict:
+        """Canonical document: the ``llm`` slot is this runtime's model."""
+        if "llm" not in SERVED_JOB_ROLES:
+            raise RoleNotServed("this runtime does not serve the llm role")
+        slot = self.slot("llm")
+        if not slot["enabled"]:
+            raise ProviderNotConfigured(
+                "llm slot is disabled in this layer; no enabled candidate")
+        ref = slot["credential_ref"]
+        if ref is None:
+            raise CredentialUnresolved("llm slot has no credential_ref")
+        limits = {
+            "max_output_tokens": (slot["max_output_tokens"]
+                                  or DEFAULT_MAX_OUTPUT_TOKENS),
+            "timeout_sec": slot["timeout_sec"] or DEFAULT_TIMEOUT_SEC,
+        }
+        return {
+            "role": "llm",
+            "provider_id": slot["where"],
+            "provider_kind": slot["adapter"],
+            "model": slot["model"],
+            "base_url": slot["base_url"],
+            "url": slot["base_url"] + "/chat/completions",
+            "credential_ref": ref,
+            "fallbacks": slot["fallback"],
+            "tiers": [item["tier"] or item["model"] for item in slot["tiers"]],
+            "limits": {"max_output_tokens": int(limits["max_output_tokens"]),
+                       "timeout_sec": float(limits["timeout_sec"])},
+            # The slot's own probe block, defaulted per the contract.
+            "health": slot["health"],
+            "slot": slot,
+        }
+
     # -- memory -----------------------------------------------------------
     def memory_settings(self, card_id: str, default_namespace: str) -> dict:
-        settings = self.merged().get("memory")
+        source = self.data if self.canonical else self.merged()
+        settings = source.get("memory")
         if settings is None:
             return {"scope": "private", "namespace": default_namespace,
                     "retention_turns": DEFAULT_RETENTION_TURNS,
                     "source": "default"}
         if not isinstance(settings, dict):
             raise RegistryInvalid("memory must be an object")
+        if self.canonical:
+            unknown = sorted(str(key) for key in settings if key not in MEMORY_KEYS
+                             and key != "retention_turns")
+            if unknown:
+                raise UnknownField("memory has unknown field(s): %s"
+                                   % ", ".join(unknown))
+            for required in ("scope", "namespace"):
+                if not settings.get(required):
+                    raise RegistryInvalid("memory.%s is required" % required)
         scope = settings.get("scope", "private")
         if scope not in ("private", "public"):
             raise RegistryInvalid("memory.scope must be private or public, got %r" % (scope,))
@@ -393,8 +617,16 @@ class Registry:
         retention = settings.get("retention_turns", DEFAULT_RETENTION_TURNS)
         if not isinstance(retention, int) or isinstance(retention, bool) or retention < 1:
             raise RegistryInvalid("memory.retention_turns must be a positive integer")
+        retention_policy = settings.get("retention")
+        if retention_policy is not None:
+            turns = parse_retention(retention_policy)
+            if turns is not None:
+                retention = turns
         return {"scope": scope, "namespace": namespace,
-                "retention_turns": retention, "source": "registry"}
+                "retention_turns": retention,
+                "retention": retention_policy,
+                "adapter": settings.get("adapter"),
+                "source": "registry"}
 
     def memory_is_configured(self) -> bool:
         return isinstance(self.merged().get("memory"), dict)
@@ -405,15 +637,18 @@ def normalise_ref(ref) -> dict:
     """Credential reference in either spelling -> {kind, name|path}."""
     if isinstance(ref, dict):
         kind = ref.get("kind")
-        if kind in ("env", "file", "derived"):
+        if kind in ("env", "file", "derived", "secret"):
             key = "path" if kind == "file" else "name"
             value = ref.get(key)
+            if value is None and kind == "derived":
+                value = ref.get("id")
             if not isinstance(value, str) or not value.strip():
                 raise CredentialUnresolved("credential_ref kind=%s needs a %s" % (kind, key))
             return {"kind": kind, key: value.strip()}
         if kind is not None:
             raise CredentialUnresolved(
-                "credential_ref kind %r is not supported (env, file, derived)" % (kind,))
+                "credential_ref kind %r is not supported (env, file, derived, "
+                "secret)" % (kind,))
         # Legacy object without kind: env when a name, file when a path.
         name, path = ref.get("name"), ref.get("path")
         if isinstance(name, str) and name.strip():
@@ -426,9 +661,10 @@ def normalise_ref(ref) -> dict:
         if value.startswith("env:"):
             return {"kind": "env", "name": value[len("env:"):].strip()}
         if value.startswith("secret://"):
-            # The shared secret store resolves refs into the environment
-            # before the process starts; the runtime never reads values.
-            return {"kind": "env", "name": value[len("secret://"):].strip()}
+            # A secret-store reference, e.g. secret://llm/deepseek#api_key.
+            # This runtime has no store client, so it is carried and refused
+            # at resolution by name rather than guessed into an env var.
+            return {"kind": "secret", "name": value[len("secret://"):].strip()}
         if value.startswith("file:"):
             return {"kind": "file", "path": value[len("file:"):].strip()}
         if value.startswith("derived:"):
@@ -439,38 +675,268 @@ def normalise_ref(ref) -> dict:
     raise CredentialUnresolved("model.credential_ref is required")
 
 
-def normalise_fallbacks(raw) -> list[dict]:
-    """Fallback entries may be strings or objects (contract)."""
+def normalise_fallbacks(raw, *, slot: dict | None = None) -> list[dict]:
+    """Ordered fallbacks: a string is a model, an object may restrict itself."""
     if raw is None:
         return []
     if isinstance(raw, (str, dict)):
         raw = [raw]
     if not isinstance(raw, list):
-        raise RegistryInvalid("model.fallbacks must be a list")
+        raise RegistryInvalid("fallback must be a list")
     out = []
-    for entry in raw:
+    for index, entry in enumerate(raw):
+        where = "fallback[%d]" % index
         if isinstance(entry, str):
             if entry.strip():
-                out.append({"model": entry.strip()})
+                out.append({"model": entry.strip(), "enabled": True,
+                            "capabilities": None, "tier": None,
+                            "source": where})
         elif isinstance(entry, dict):
-            out.append(dict(entry))
+            unknown = sorted(str(key) for key in entry
+                             if key not in {"model", "enabled", "capabilities",
+                                            "tier", "tiers"})
+            if unknown:
+                raise UnknownField("%s has unknown field(s): %s"
+                                   % (where, ", ".join(unknown)))
+            model_id = entry.get("model")
+            tier = entry.get("tier")
+            if tier is not None:
+                merged = dict(slot or {})
+                merged.update({"tier": tier,
+                               "tiers": entry.get("tiers", merged.get("tiers"))})
+                if model_id:
+                    # A named model wins; a tier that also resolves must agree.
+                    try:
+                        from_tier = resolve_tier(merged)
+                    except ModelNotConfigured:
+                        from_tier = None
+                    if from_tier and model_id != from_tier:
+                        raise ModelNotConfigured(
+                            "%s names model %r but tier %r resolves to %r"
+                            % (where, model_id, tier, from_tier))
+                else:
+                    model_id = resolve_tier(merged)
+            if not isinstance(model_id, str) or not model_id.strip():
+                raise RegistryInvalid("%s needs a model (or a resolvable tier)" % where)
+            capabilities = entry.get("capabilities")
+            if capabilities is not None:
+                capabilities = _capabilities(capabilities, where)
+            enabled = entry.get("enabled", True)
+            if not isinstance(enabled, bool):
+                raise RegistryInvalid("%s.enabled must be a boolean" % where)
+            out.append({"model": model_id.strip(), "enabled": enabled,
+                        "capabilities": capabilities,
+                        "tier": tier if isinstance(tier, str) else None,
+                        "source": where})
+        else:
+            raise RegistryInvalid("%s must be a string or an object" % where)
     return out
 
 
 def normalise_tiers(model: dict) -> list:
-    """Accept ``tiers`` (list) or ``tier`` (single) and keep order."""
+    """Ordered ``[{tier, model}]`` from ``tiers``/``tier``.
+
+    Both spellings are accepted: the canonical object mapping
+    ``{"flash": "deepseek-chat"}`` (declared order is promotion order) and
+    the local list of model ids, which carries no tier names.
+    """
     tiers = model.get("tiers")
+    out: list[dict] = []
+    if isinstance(tiers, dict):
+        for name, model_id in tiers.items():
+            if not isinstance(model_id, str) or not model_id.strip():
+                raise RegistryInvalid("tiers.%s must be a model id" % name)
+            out.append({"tier": str(name), "model": model_id.strip()})
+    elif isinstance(tiers, list):
+        for entry in tiers:
+            if isinstance(entry, dict):
+                name = entry.get("tier", entry.get("name"))
+                model_id = entry.get("model")
+                if not isinstance(model_id, str) or not model_id.strip():
+                    raise RegistryInvalid("a tiers entry needs a model id")
+                out.append({"tier": str(name) if name is not None else "",
+                            "model": model_id.strip()})
+            elif isinstance(entry, str) and entry.strip():
+                out.append({"tier": "", "model": entry.strip()})
+    elif isinstance(tiers, str) and tiers.strip():
+        out.append({"tier": "", "model": tiers.strip()})
+    elif tiers is not None:
+        raise RegistryInvalid("tiers must be an object or a list")
+
     single = model.get("tier")
-    values = []
-    if isinstance(tiers, list):
-        values.extend(tiers)
-    elif isinstance(tiers, (str, int)):
-        values.append(tiers)
-    if isinstance(single, (str, int)) and single not in values:
-        values.append(single)
-    elif isinstance(single, list):
-        values.extend(v for v in single if v not in values)
-    return values
+    if isinstance(single, list):
+        for name in single:
+            if not any(item["tier"] == str(name) for item in out):
+                out.append({"tier": str(name), "model": ""})
+    elif isinstance(single, str) and single.strip():
+        if not any(item["tier"] == single.strip() for item in out):
+            out.append({"tier": single.strip(), "model": ""})
+    return out
+
+
+def resolve_tier(model: dict) -> str | None:
+    """The model id a slot's ``tier`` selects, or None when it names none."""
+    tier = model.get("tier")
+    if tier is None or isinstance(tier, list):
+        return None
+    tiers = normalise_tiers(model)
+    for item in tiers:
+        if item["tier"] == str(tier):
+            return item["model"] or None
+    raise ModelNotConfigured(
+        "tier %r is not in tiers (%s)" % (tier, ", ".join(
+            item["tier"] for item in tiers if item["tier"]) or "none"))
+
+
+def _capabilities(raw, where: str) -> list[str]:
+    if not isinstance(raw, list):
+        raise RegistryInvalid("%s.capabilities must be a list" % where)
+    out = []
+    for item in raw:
+        if not isinstance(item, str) or not CAPABILITY_RE.match(item):
+            raise RegistryInvalid(
+                "%s.capabilities entry %r is not <port>.<verb>[.<noun>]"
+                % (where, item if isinstance(item, str) else type(item).__name__))
+        out.append(item)
+    return out
+
+
+def normalise_health(raw, *, base_url: str = "") -> dict:
+    """The honest-probe block: how to test this slot without guessing."""
+    if raw is None:
+        return {"path": "/models", "method": "GET", "expect_status": None,
+                "auth": "bearer", "source": "default", "base_url": base_url}
+    if not isinstance(raw, dict):
+        raise RegistryInvalid("health must be an object")
+    unknown = sorted(str(key) for key in raw if key not in HEALTH_KEYS)
+    if unknown:
+        raise UnknownField("health has unknown field(s): %s" % ", ".join(unknown))
+    path = raw.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise RegistryInvalid("health.path is required and must start with /")
+    method = raw.get("method", "GET")
+    if method not in ("GET", "HEAD"):
+        raise RegistryInvalid("health.method must be GET or HEAD")
+    expect = raw.get("expect_status")
+    if expect is not None:
+        values = expect if isinstance(expect, list) else [expect]
+        if not values or any(isinstance(v, bool) or not isinstance(v, int)
+                             or not 100 <= v <= 599 for v in values):
+            raise RegistryInvalid("health.expect_status must be a status or a list")
+        expect = tuple(values)
+    auth = raw.get("auth", "bearer")
+    if auth not in ("bearer", "none"):
+        raise RegistryInvalid("health.auth must be bearer or none")
+    return {"path": path, "method": method, "expect_status": expect,
+            "auth": auth, "source": "slot", "base_url": base_url}
+
+
+def normalise_slot(role: str, raw, *, aspect: str | None = None,
+                   strict: bool = True) -> dict:
+    """One canonical provider slot, validated and normalised for selection.
+
+    Structure is always validated. ``strict=False`` tolerates the two things
+    that mean "this runtime cannot serve this slot" (an adapter family it
+    does not implement, and no model id) so that a shared account file naming
+    another runtime's role still reads.
+    """
+    where = "providers.%s" % role if not aspect else "scopes.%s.%s" % (aspect, role)
+    if not isinstance(raw, dict):
+        raise RegistryInvalid("%s must be an object" % where)
+    unknown = sorted(str(key) for key in raw if key not in SLOT_KEYS)
+    if unknown:
+        raise UnknownField("%s has unknown field(s): %s"
+                           % (where, ", ".join(unknown)))
+    adapter = _adapter_of(raw, where)
+    servable = adapter in SUPPORTED_ADAPTERS
+    if strict and not servable:
+        raise ProviderUnknownKind(
+            "%s adapter %r is not supported (known: %s)"
+            % (where, adapter, ", ".join(sorted(SUPPORTED_ADAPTERS))))
+    base_url = raw.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise RegistryInvalid("%s has no base_url" % where)
+    base_url = base_url.strip().rstrip("/")
+
+    declared_tier = raw.get("tier")
+    declared_tiers = raw.get("tiers")
+    if isinstance(declared_tier, str) and isinstance(declared_tiers, (dict, list)):
+        if isinstance(declared_tiers, dict):
+            names = {str(name) for name in declared_tiers}
+        else:
+            names = {str(entry.get("tier", entry.get("name")))
+                     for entry in declared_tiers if isinstance(entry, dict)}
+            names.discard("None")
+        if names and declared_tier not in names:
+            # A tier the slot does not declare is a refusal, never a default.
+            raise ModelNotConfigured(
+                "%s names tier %r but tiers declares %s"
+                % (where, declared_tier, ", ".join(sorted(names))))
+    tiers = normalise_tiers(raw)
+    model_id = raw.get("model")
+    from_tier = resolve_tier(raw)
+    if model_id is not None and not isinstance(model_id, str):
+        raise RegistryInvalid("%s.model must be a string" % where)
+    if from_tier and model_id and model_id.strip() != from_tier:
+        raise ModelNotConfigured(
+            "%s names model %r but tier %r resolves to %r"
+            % (where, model_id, raw.get("tier"), from_tier))
+    model_id = (model_id or from_tier or "").strip()
+    if not model_id and strict:
+        raise ModelNotConfigured("%s needs a model (or a tier that names one)" % where)
+
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise RegistryInvalid("%s.enabled must be a boolean" % where)
+    capabilities = raw.get("capabilities")
+    capabilities = None if capabilities is None else _capabilities(capabilities, where)
+
+    max_output = raw.get("max_output_tokens")
+    if max_output is not None and (isinstance(max_output, bool)
+                                   or not isinstance(max_output, int)
+                                   or max_output < 1):
+        raise RegistryInvalid("%s.max_output_tokens must be a positive integer" % where)
+    timeout = raw.get("timeout_sec")
+    if timeout is not None and (isinstance(timeout, bool)
+                                or not isinstance(timeout, (int, float))
+                                or timeout <= 0):
+        raise RegistryInvalid("%s.timeout_sec must be a positive number" % where)
+
+    return {
+        "role": role,
+        "aspect": aspect,
+        "where": where,
+        "adapter": adapter,
+        "servable": servable,
+        "base_url": base_url,
+        "model": model_id,
+        "tier": raw.get("tier") if isinstance(raw.get("tier"), str) else None,
+        "tiers": tiers,
+        "enabled": enabled,
+        "capabilities": capabilities,
+        "max_output_tokens": max_output,
+        "timeout_sec": float(timeout) if timeout is not None else None,
+        "fallback": normalise_fallbacks(raw.get("fallback", raw.get("fallbacks")),
+                                       slot=raw),
+        "credential_ref": normalise_ref(raw.get("credential_ref"))
+        if raw.get("credential_ref") not in (None, "") else None,
+        "relays": raw.get("relays"),
+        "bridge": raw.get("bridge"),
+        "health": normalise_health(raw.get("health"), base_url=base_url),
+    }
+
+
+def parse_retention(raw: str) -> int | None:
+    """``keep``/``session``/``ttl:N[smhd]`` -> turns, None when unbounded."""
+    if not RETENTION_RE.match(raw):
+        raise RegistryInvalid(
+            "memory.retention must be keep, session or ttl:N[s|m|h|d], got %r"
+            % (raw,))
+    if raw == "session":
+        return 1
+    if raw.startswith("ttl:"):
+        return int(raw[4:-1])
+    return None
 
 
 # ── Credential resolution (references only, never values) ──────────────────
@@ -482,6 +948,10 @@ def resolve_credential(ref) -> str:
         if not value:
             raise CredentialUnresolved("credential env %s is empty or unset" % ref["name"])
         return value
+    if ref["kind"] == "secret":
+        raise CredentialUnresolved(
+            "secret://%s needs a secret-store client this runtime does not have"
+            % ref["name"])
     if ref["kind"] == "derived":
         raise CredentialUnresolved(
             "credential derivation %r is not implemented by this runtime" % ref["name"])
