@@ -1045,7 +1045,12 @@ def build_dm_filter(since: int) -> dict:
 # bounded count/TTL) to DEDUP_PATH, reloaded at import. Past the TTL the
 # 1h event window above is the remaining guard — by then events are
 # stale-dropped anyway.
+#: Authenticated event ids: the replay guard that survives a restart.
 _seen_event_ids: OrderedDict[str, float] = OrderedDict()
+#: Unauthenticated ids seen recently. In memory only: forged traffic must not
+#: be able to evict a verified id from the persisted guard, so it gets its own
+#: bounded bucket that is never written to disk.
+_unverified_ids: OrderedDict[str, float] = OrderedDict()
 _last_event_created_at: int = 0
 
 
@@ -1091,19 +1096,48 @@ def _save_persisted_dedup() -> bool:
 
 
 def _is_duplicate_event(event_id: str) -> bool:
+    """Cheap replay check. Records nothing that requires authentication.
+
+    An event that has not been authenticated yet is only parked in the
+    in-memory bucket, so a stranger who can publish to the relay cannot evict
+    a verified id (and cannot write to the persisted guard at all). The id
+    moves into the persisted store in `_mark_event_authenticated`.
+    """
     now = time.time()
-    expired = [d for d, ts in _seen_event_ids.items() if now - ts > DEDUP_TTL_SEC]
-    for d in expired:
-        del _seen_event_ids[d]
+    for store in (_seen_event_ids, _unverified_ids):
+        expired = [d for d, ts in store.items() if now - ts > DEDUP_TTL_SEC]
+        for d in expired:
+            del store[d]
     digest = _dedup_digest(event_id)
     if digest in _seen_event_ids:
         _seen_event_ids.move_to_end(digest)
         return True
-    _seen_event_ids[digest] = now
+    if digest in _unverified_ids:
+        _unverified_ids.move_to_end(digest)
+        return True
+    _unverified_ids[digest] = now
+    while len(_unverified_ids) > DEDUP_MAX_EVENTS:
+        _unverified_ids.popitem(last=False)
+    return False
+
+
+def _mark_event_authenticated(event_id: str) -> None:
+    """Promote an event id into the persisted replay guard.
+
+    Called only after the event's signature (or, for a gift-wrap, its seal)
+    has been verified, so the guard reflects what was actually trusted.
+    """
+    if not event_id:
+        return
+    digest = _dedup_digest(event_id)
+    _unverified_ids.pop(digest, None)
+    if digest in _seen_event_ids:
+        _seen_event_ids.move_to_end(digest)
+        return
+    _seen_event_ids[digest] = time.time()
     while len(_seen_event_ids) > DEDUP_MAX_EVENTS:
         _seen_event_ids.popitem(last=False)
     _save_persisted_dedup()
-    return False
 
 
 _load_persisted_dedup()
@@ -1176,6 +1210,8 @@ async def handle_event(ws, event: dict):
         if signal is None:
             log.warning("Unrecognised call-signal content id=%s — skipping", eid)
             return
+        # Verified above: only now may this id enter the persisted guard.
+        _mark_event_authenticated(event.get("id") or "")
         reply_text = handle_call_signal(sender, signal)
         record_call_signal_task(sender, event)
         try:
@@ -1201,6 +1237,9 @@ async def handle_event(ws, event: dict):
     if not plaintext:
         log.warning("Could not decrypt/authenticate event %s — skipping", eid)
         return
+    # Authenticated (signature for kind 4, seal for a gift-wrap): the id may
+    # now join the replay guard that matters.
+    _mark_event_authenticated(event.get("id") or "")
 
     # Never log DM bodies: sender prefix and length only.
     log.info("Decrypted DM from %s... (%d chars)", (real_sender or "?")[:12], len(plaintext))

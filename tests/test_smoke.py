@@ -449,6 +449,11 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
     def test_persisted_dedup_survives_simulated_restart(self):
         raw_id = "restart-replay-event-42"
         self.assertFalse(agent._is_duplicate_event(raw_id))
+        # Unauthenticated ids stay in memory only (Wave 7): forged traffic
+        # must not be able to evict a verified id, so nothing is persisted
+        # until the event has actually been authenticated.
+        self.assertFalse(pathlib.Path(agent.DEDUP_PATH).exists())
+        agent._mark_event_authenticated(raw_id)
         file_text = pathlib.Path(agent.DEDUP_PATH).read_text()
         self.assertNotIn(raw_id, file_text)  # hashed IDs only, never raw IDs/bodies
         self.assertIn(hashlib.sha256(raw_id.encode()).hexdigest(), file_text)

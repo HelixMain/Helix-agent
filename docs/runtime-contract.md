@@ -362,6 +362,26 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
 
 ## Dedup store
 
+Two buckets, because one store was being written by unauthenticated input:
+
+| Bucket | Who writes it | Persisted | Can it evict the other? |
+| --- | --- | --- | --- |
+| `_seen_event_ids` | a verified event only (`_mark_event_authenticated`) | yes, hashed ids + timestamps | yes, bounded to `DEDUP_MAX_EVENTS` |
+| `_unverified_ids` | any event seen, before verification | **never** | no |
+
+`_is_duplicate_event` is the cheap replay check and records only into the
+in-memory bucket, so forged traffic cannot evict a verified id or touch the
+file. An id is promoted into the persisted guard after the signature check
+(kind 4) or seal check (gift-wrap) has passed, and after a call signal has been
+verified — never before.
+
+Before Wave 7 the single store was written ahead of verification, which let a
+stranger with relay write access fill it with garbage, evict genuine ids and
+have a replayed authentic event processed twice. Reproduced, then fixed:
+`tests/test_dedup_trust.py`.
+
+### Dedup file format
+
 - File: `HELIX_DEDUP_PATH`, default beside the log file
   (`HELIX_LOG_PATH` directory + `/helix-dedup.json`).
 - Format: JSON object `{sha256(event_id): wall_timestamp}` — hashed
