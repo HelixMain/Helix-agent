@@ -66,11 +66,14 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_LIFECYCLE` | `1` | Lifecycle event log on/off (`0`/`false`/`no` disables). |
 | `HELIX_LIFECYCLE_PATH` | `<state dir>/lifecycle.jsonl` | Append-only lifecycle event log (owner-only) a supervisor reads as a file. |
 | `HELIX_LIFECYCLE_MAX_EVENTS` | `2000` | Events kept; older ones are dropped on compaction. |
+| `HELIX_CONFIG` | `<state dir>/registry.json` | Provider registry document: role, providers, model, limits, memory scope/retention. Re-read when the file changes. |
 
-Non-env constants provisioning cannot change yet (model port is a
-later tranche): OmniRouter base URL, key file path, and model id are
-code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
-`MODEL`), not env vars.
+Model/provider and memory settings are **not** code constants any more:
+they come from the provider registry document read via `HELIX_CONFIG`
+(see `docs/registry-config.md` and the registry section below). There is
+no hardcoded fallback provider — a missing or broken registry is a named
+refusal (`registry-missing`, `role-missing`, `model-missing`,
+`credential-unresolved`, …).
 
 ## Execution limits and receipts
 
@@ -159,8 +162,13 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   card carries none), the `mem/card/<card_id>` namespace resolved as
   above, and the agent pubkey. Changing any of them changes the hash;
   changing the door (DM vs ACP) or the process does not.
-- Both doors call the same function: DM task receipts and ACP task
-  receipts carry the same `identity_hash` for the same config. The
+- Both doors call the same function: DM task receipts, phone/video
+  call-signal receipts and ACP task receipts carry the same
+  `identity_hash` for the same config; a test compares all three for one
+  process, and a transport difference (`nostr-dm`, `call-signal`, `acp`)
+  never changes the hash. A change to the SID id or the card's acting
+  layer does change it, while a provenance/appendix edit does not
+  (`acting_hash` semantics). The
   read-only ops surface is `python agent.py --identity`, which prints the
   descriptor as JSON (no transport, no keys required beyond what is set).
 - OMO/SID contract confirmed (Helixmain, OMO `ee3e8ac`,
@@ -173,6 +181,44 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   helix-agent matches this: an absent `HELIX_SID_ID` reads as `""`
   (test `test_omitted_sid_id_is_empty_not_a_placeholder`), and
   `card_acting_hash()` prefers the card's `acting_hash`.
+
+## Model selection and the provider registry
+
+- One document, `HELIX_CONFIG`, names the role, the provider entry used,
+  the model id, the request limits and a credential *reference* (env name
+  or file path). Field shapes and the named-refusal table live in
+  `docs/registry-config.md`.
+- `agent.call_llm` reads it per call: provider id + model id go into the
+  request, `limits.max_output_tokens`/`timeout_sec` bound the payload and
+  the HTTP timeout, and the credential is resolved from its reference at
+  call time. Nothing about the provider is hardcoded.
+- Swap without a code edit: editing `model.provider`/`model.model` in the
+  document changes the backend and the reply, while CARD, permissions,
+  memory namespace and `identity_hash` stay the same.
+- Fail-closed: a missing document, missing role, unknown provider id or
+  kind, missing model id, or unresolvable credential raises a named
+  `RegistryError`; no provider call is made and no fallback provider is
+  used. The DM door refuses to start (exit 2), the ACP door refuses the
+  prompt, and a chat gets a plain `Configuration error (<code>)` reply
+  plus a task receipt with status `config_error`.
+
+## Memory configuration (scope, namespace, retention)
+
+- When the registry document has a `memory` section it drives the
+  conversation store: `scope` (`private` default | `public`),
+  `namespace` (default private `card/<card_id>`, default public
+  `public`), and `retention_turns` (turns kept per conversation, default
+  20, bounded like `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION`).
+- The slug is built segment-wise from the resolved namespace:
+  `mem/<namespace>/conversations/<sender_pubkey>`.
+- A `public`-scope config reads only the public namespace, so private
+  card-namespace engrams are unreachable from it (proven by a test that
+  seeds a private engram and shows it is never requested). A scope and
+  namespace that contradict each other are refused
+  (`memory-scope-conflict`) rather than guessed at.
+- Absent registry: the contract defaults apply (private card namespace,
+  20 turns). Memory settings are read at import, so a memory change is a
+  restart; model settings are not.
 
 ## Agent-to-agent messaging
 
@@ -316,7 +362,9 @@ Not read by helix-agent (mismatches to route):
   provisioning must translate it to `HELIX_CARD_ID=<bare id>` until
   Bino confirms the exact name/shape for a follow-up wiring.
 - Model/provider env: no `HELIX_MODEL_*`/`OMNIROUTER_*` env vars are
-  read (OmniRouter base/key/model are code constants) — model port
-  is the next tranche, per the tranche-1 audit.
+  read. Provider, model and credential reference come from the registry
+  document at `HELIX_CONFIG`; its assumed shape and the open questions
+  (file location, schema ownership, shared provider registry, role
+  vocabulary) are listed in `docs/registry-config.md` for Bino/OMO.
 - SID/acting-hash questions are closed by OMO `ee3e8ac` (see Identity
   continuity); nothing is outstanding for provisioning there.

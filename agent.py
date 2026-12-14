@@ -24,15 +24,16 @@ import minipae
 
 import helix_runtime as runtime
 import agent_messaging as messaging
+import config_registry
 import lifecycle
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
 RELAY_WS        = os.environ.get("HELIX_RELAY_WS", "wss://omokoda.duckdns.org:3443/relay")
 RELAY_AUTH_TAG  = "wss://omokoda.duckdns.org:3443"   # no path in AUTH tag
-OMNIROUTER_BASE = "http://127.0.0.1:8300/v1"
-OMNIROUTER_KEY_FILE = "/opt/ares/.omniroute_key_swarm_orchestrator"
-MODEL           = "free-pool"
+# Model/provider settings are NOT code constants: they come from the
+# provider registry document (config_registry, HELIX_CONFIG). See
+# docs/runtime-contract.md and docs/registry-config.md.
 BASE_SYSTEM_PROMPT = (
     "You are Helix, a sovereign AI agent on the omokoda network. "
     "You communicate via Nostr DMs. Be concise and helpful."
@@ -278,6 +279,25 @@ def _derive_card_id(card: dict | None = None) -> str:
 
 MEMORY_CARD_ID = _derive_card_id()
 MEMORY_NAMESPACE = _MEMORY_NAMESPACE_ENV or memory_namespace_for(MEMORY_CARD_ID)
+# Registry memory settings (Wave 3): scope, namespace and retention come
+# from the config document when it declares them, so a public-scope config
+# can only ever reach the public namespace. A present-but-contradictory
+# memory section fails closed at import; an absent registry keeps the
+# contract defaults above.
+try:
+    _MEMORY_SETTINGS = config_registry.memory_settings(MEMORY_CARD_ID, MEMORY_NAMESPACE)
+except config_registry.RegistryMissing:
+    # No registry document: keep the contract defaults (private card scope).
+    _MEMORY_SETTINGS = {"scope": "private", "namespace": MEMORY_NAMESPACE,
+                        "retention_turns": MAX_HISTORY, "source": "absent"}
+except config_registry.RegistryError as _exc:
+    raise RuntimeError("helix-agent: memory configuration refused (%s)" % _exc) from None
+MEMORY_SCOPE = _MEMORY_SETTINGS["scope"]
+MAX_HISTORY = int(_MEMORY_SETTINGS["retention_turns"])
+if _MEMORY_SETTINGS["source"] == "registry":
+    MEMORY_NAMESPACE = _MEMORY_SETTINGS["namespace"]
+    log.info("Memory scope=%s namespace=%s retention=%d turns",
+             MEMORY_SCOPE, MEMORY_NAMESPACE, MAX_HISTORY)
 
 
 # ── Identity continuity ─────────────────────────────────────────────────────
@@ -335,9 +355,12 @@ def identity_hash() -> str:
     return identity_fingerprint()["identity_hash"]
 
 
-def read_omnirouter_key() -> str:
-    with open(OMNIROUTER_KEY_FILE) as fh:
-        return fh.read().strip()
+def llm_config_error_reply(exc: BaseException) -> str:
+    """Plain-language, named refusal when the provider registry is unusable."""
+    code = getattr(exc, "code", "config-error")
+    return ("Configuration error (%s): my model provider is not configured "
+            "correctly, so I cannot answer. An operator needs to fix the "
+            "provider registry." % code)
 
 
 # ── Conversation store (minipae-persisted, RAM fallback) ─────────────────────
@@ -372,11 +395,13 @@ def _get_memory_client():
 
 
 def conversation_slug(sender_pubkey: str) -> str:
-    # Contract form via segments: mem/card/<card_id>/conversations/<sender>
-    # (build_slug("card/<id>", ...) would flatten to mem/card-<id>/...).
-    if _MEMORY_NAMESPACE_ENV:
-        return minipae.build_slug(_MEMORY_NAMESPACE_ENV, "conversations", sender_pubkey)
-    return minipae.build_slug("card", MEMORY_CARD_ID, "conversations", sender_pubkey)
+    # Contract form via segments: mem/<namespace>/conversations/<sender>.
+    # The namespace is the resolved MEMORY_NAMESPACE (registry memory
+    # section, else the contract card namespace), split into segments so a
+    # slashed value is never flattened to mem/card-<id>/....
+    namespace = _MEMORY_NAMESPACE_ENV or MEMORY_NAMESPACE
+    segments = [part for part in namespace.split("/") if part]
+    return minipae.build_slug(*segments, "conversations", sender_pubkey)
 
 
 def _load_persisted_turns(sender_pubkey: str) -> list[dict]:
@@ -482,16 +507,24 @@ def is_agent_voice_active() -> bool:
 
 # ── LLM call ─────────────────────────────────────────────────────────────────
 async def call_llm(messages: list[dict]) -> str:
-    key = read_omnirouter_key()
+    """One model turn through the registry-selected provider.
+
+    Configuration failures raise config_registry.RegistryError by name and
+    never fall back to a hardcoded provider, so a broken registry refuses
+    instead of silently calling something else. Only transport failures
+    degrade to the soft retry line.
+    """
+    config = config_registry.model_config()
+    key = config_registry.resolve_credential(config["credential_ref"])
     payload = {
-        "model": MODEL,
+        "model": config["model"],
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-        "max_tokens": 500,
+        "max_tokens": config["limits"]["max_output_tokens"],
     }
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=config["limits"]["timeout_sec"]) as client:
             resp = await client.post(
-                f"{OMNIROUTER_BASE}/chat/completions",
+                config["url"],
                 headers={
                     "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
@@ -501,7 +534,8 @@ async def call_llm(messages: list[dict]) -> str:
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"].strip()
     except Exception as exc:
-        log.error("LLM call failed: %s", exc)
+        log.error("LLM call failed provider=%s model=%s: %s",
+                  config["provider_id"], config["model"], type(exc).__name__)
         return "I'm thinking... try again shortly."
 
 
@@ -720,6 +754,11 @@ async def handle_agent_message(sender_pubkey: str, message: dict, event: dict) -
         budget.finish_from_error(exc)
         log.error("ALERT: a2a task %s hit its %s cap", budget.task_id, exc.cap)
         return cap_reply(exc.cap, budget)
+    except config_registry.RegistryError as exc:
+        budget.finish("config_error", exc.code)
+        log.error("ALERT: a2a task %s refused by provider registry: %s",
+                  budget.task_id, exc.code)
+        return llm_config_error_reply(exc)
     except Exception as exc:
         budget.finish("error", type(exc).__name__)
         raise
@@ -727,6 +766,24 @@ async def handle_agent_message(sender_pubkey: str, message: dict, event: dict) -
     log.info("Agent message from %s... answered (%d chars)",
              (sender_pubkey or "?")[:12], len(reply))
     return reply
+
+
+def record_call_signal_task(sender_pubkey: str, event: dict) -> dict:
+    """Phone/video surface task receipt (identity + transport only).
+
+    Signalling does not call the model, so the budget is finished at once;
+    the point of the record is that the same fingerprint is emitted for the
+    phone/video surface as for messaging and ACP.
+    """
+    budget = runtime.TaskBudget(
+        runtime.short_id(event.get("id") or ""),
+        "call-signal",
+        conversation=conversation_slug(sender_pubkey),
+        max_seconds=runtime.task_max_seconds(),
+        max_steps=runtime.task_max_steps(),
+        identity_hash=identity_hash(),
+    )
+    return budget.finish("completed", "call signal")
 
 
 def cap_reply(cap: str, budget) -> str:
@@ -912,6 +969,7 @@ async def handle_event(ws, event: dict):
             log.warning("Unrecognised call-signal content id=%s — skipping", eid)
             return
         reply_text = handle_call_signal(sender, signal)
+        record_call_signal_task(sender, event)
         try:
             reply_ev = build_reply_event(sender, reply_text)
             await ws.send(json.dumps(["EVENT", reply_ev]))
@@ -946,6 +1004,7 @@ async def handle_event(ws, event: dict):
     a2a_message = None if signal is not None else messaging.parse_agent_message(plaintext)
     if signal is not None:
         reply_text = handle_call_signal(real_sender, signal)
+        record_call_signal_task(real_sender, event)
         log.info("Call-signal path (via DM) — type=%s call_id=%s", signal["type"], signal.get("call_id"))
     elif a2a_message is not None:
         # Agent-to-agent turn: authenticated sender, same dedup/queue path,
@@ -977,6 +1036,11 @@ async def handle_event(ws, event: dict):
             budget.finish_from_error(exc)
             reply_text = cap_reply(exc.cap, budget)
             log.error("ALERT: task %s hit its %s cap", budget.task_id, exc.cap)
+        except config_registry.RegistryError as exc:
+            budget.finish("config_error", exc.code)
+            reply_text = llm_config_error_reply(exc)
+            log.error("ALERT: task %s refused by provider registry: %s",
+                      budget.task_id, exc.code)
         else:
             budget.finish("completed")
 
@@ -1130,6 +1194,16 @@ async def reconnect_loop(run_once, *, max_attempts: int = MAX_RECONNECT_ATTEMPTS
 
 async def main():
     _require_keys()
+    # Provider registry gate (Wave 3): role, provider, model and a
+    # credential reference must be declared and readable. A missing or
+    # broken registry is an honest refusal, not a hardcoded fallback.
+    try:
+        startup_model = config_registry.require_model()
+    except config_registry.RegistryError as exc:
+        log.error("ALERT: helix-agent refuses to start: %s", exc)
+        raise SystemExit(2) from exc
+    log.info("Model provider=%s model=%s", startup_model["provider_id"],
+             startup_model["model"])
     # Lifecycle events (Wave 2, section 6): created on first run then
     # started, and stopped on exit or on SIGTERM/SIGINT, in a persistent
     # log a supervisor reads as a plain file.

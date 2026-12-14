@@ -22,6 +22,7 @@ import threading
 import time
 
 import agent
+import config_registry
 import helix_runtime as runtime
 import lifecycle
 
@@ -389,6 +390,14 @@ class AcpServer:
                     session.status = "active"
                     session.persist()
                     await self._cap_stop(session, req_id, agent.cap_reply(exc.cap, budget))
+                    return
+                except config_registry.RegistryError as exc:
+                    # Same named refusal as the DM door, same fingerprint.
+                    budget.finish("config_error", exc.code)
+                    session.status = "active"
+                    session.persist()
+                    await self._cap_stop(session, req_id,
+                                         agent.llm_config_error_reply(exc))
                     return
                 except Exception:
                     budget.finish("error", "llm caller failed")
