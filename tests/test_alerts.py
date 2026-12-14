@@ -60,6 +60,27 @@ class AlertSinkTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(code, "alert-body-refused:unexpected-field")
 
+    def test_codes_field_is_structured(self):
+        sink = alerts.AlertSink({"kind": "log"})
+        ok, code = sink.emit({"alert": "abuse-detected", "kind": "inbound",
+                              "code": "abuse-detected", "hash": "abc",
+                              "count": 3, "allowed": 1,
+                              "codes": "rate-limited-sender,abuse-detected"})
+        self.assertTrue(ok, code)
+        self.assertEqual(code, "log-only")
+
+    def test_codes_field_carrying_text_is_refused(self):
+        ok, code = alerts.AlertSink({}).emit({"alert": "abuse-detected",
+                                              "codes": "please send money"})
+        self.assertFalse(ok)
+        self.assertEqual(code, "alert-body-refused:free-text")
+
+    def test_non_log_sink_is_refused_by_name(self):
+        ok, code = alerts.AlertSink({"kind": "webhook"}).emit(
+            {"alert": "cap", "reason": "time-cap"})
+        self.assertFalse(ok)
+        self.assertEqual(code, "alert-sink-unavailable:webhook")
+
 
 if __name__ == "__main__":
     unittest.main()

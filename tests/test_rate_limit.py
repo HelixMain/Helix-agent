@@ -28,10 +28,11 @@ if minipae is not None:
     os.environ.setdefault("HELIX_NSEC_HEX", (1).to_bytes(32, "big").hex())
     os.environ.setdefault("HELIX_PUBKEY_HEX", minipae.pubkey_from_secret(1).hex())
     try:
+        import alerts as _alerts
         import config_registry as _cr
         import rate_limit as _rl
         import toolbelt as _tb
-        config_registry, rate_limit, toolbelt = _cr, _rl, _tb
+        alerts, config_registry, rate_limit, toolbelt = _alerts, _cr, _rl, _tb
     except Exception as exc:  # pragma: no cover
         _import_error = exc
 
@@ -198,6 +199,115 @@ class RateLimitTests(unittest.TestCase):
         # Direct toolbelt calls with no sender keep working (existing doors
         # that have no identity to charge); the limit needs a subject.
         self.assertEqual(rate_limit.Limiter().check("tool", ""), (True, "ok"))
+
+    # -- abuse detection: one named alert per actor per window -------------
+
+    def _capture_alerts(self):
+        events = []
+
+        def emit(sink, event):
+            events.append(event)
+            return True, "log-only"
+
+        patcher = mock.patch.object(alerts.AlertSink, "emit", emit)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return events
+
+    def test_three_refusals_trip_one_abuse_alert(self):
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 60, "abuse_threshold": 3,
+                           "max_identities": 16})
+        events = self._capture_alerts()
+        lim = rate_limit.Limiter()
+        self.assertEqual(lim.check("inbound", "mallory", now=1000.0), (True, "ok"))
+        for offset in (1.0, 2.0, 3.0, 4.0):
+            ok, code = lim.check("inbound", "mallory", now=1000.0 + offset)
+            self.assertFalse(ok)
+            if offset >= 3.0:
+                self.assertEqual(code, "abuse-detected")
+        abuse = [e for e in events if e.get("alert") == "abuse-detected"]
+        self.assertEqual(len(abuse), 1, abuse)
+        event = abuse[0]
+        self.assertEqual(event["kind"], "inbound")
+        self.assertEqual(event["count"], 3)
+        self.assertEqual(event["hash"],
+                         __import__("hashlib").sha256(b"mallory").hexdigest()[:16])
+        self.assertIn("rate-limited-sender", event["codes"].split(","))
+        self.assertTrue(alerts.check_event(event)[0], alerts.check_event(event))
+        self.assertNotIn("body", event)
+        self.assertNotIn("q", event)
+        # Receipts keep one row per refusal, alert or not.
+        self.assertGreaterEqual(
+            len([r for r in self.read_receipts()
+                 if r.get("reason") in ("rate-limited-sender", "abuse-detected")]), 4)
+
+    def test_second_trip_in_same_window_adds_no_duplicate(self):
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 60, "abuse_threshold": 2,
+                           "max_identities": 16})
+        events = self._capture_alerts()
+        lim = rate_limit.Limiter()
+        lim.check("inbound", "trent", now=2000.0)
+        stamps = [2001.0, 2002.0, 2003.0, 2004.0]
+        for stamp in stamps:
+            self.assertFalse(lim.check("inbound", "trent", now=stamp)[0])
+        abuse = [e for e in events if e.get("alert") == "abuse-detected"]
+        self.assertEqual(len(abuse), 1, abuse)
+
+    def test_second_actor_unaffected_by_firsts_abuse(self):
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 60, "abuse_threshold": 2,
+                           "max_identities": 16})
+        events = self._capture_alerts()
+        lim = rate_limit.Limiter()
+        lim.check("inbound", "attacker", now=3000.0)
+        lim.check("inbound", "attacker", now=3001.0)
+        lim.check("inbound", "attacker", now=3002.0)
+        self.assertTrue(lim.check("inbound", "bystander", now=3003.0)[0])
+        hashes = {e["hash"] for e in events if e.get("alert") == "abuse-detected"}
+        self.assertEqual(hashes, {
+            __import__("hashlib").sha256(b"attacker").hexdigest()[:16]})
+
+    def test_threshold_honoured_after_reload(self):
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 60, "abuse_threshold": 5,
+                           "max_identities": 16})
+        events = self._capture_alerts()
+        lim = rate_limit.Limiter()
+        lim.check("inbound", "robin", now=4000.0)
+        for offset in (1.0, 2.0, 3.0, 4.0):
+            lim.check("inbound", "robin", now=4000.0 + offset)
+        self.assertEqual([e for e in events if e.get("alert") == "abuse-detected"], [])
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 60, "abuse_threshold": 4,
+                           "max_identities": 16})
+        ok, code = lim.check("inbound", "robin", now=4005.0)
+        self.assertFalse(ok)
+        self.assertEqual(code, "abuse-detected")
+        self.assertEqual(len([e for e in events
+                              if e.get("alert") == "abuse-detected"]), 1)
+
+    def test_abuse_state_is_bounded(self):
+        self.write_config({"inbound_per_minute": 1, "tool_per_minute": 1,
+                           "window_seconds": 3600, "abuse_threshold": 2,
+                           "max_identities": 16})
+        lim = rate_limit.Limiter()
+        for stamp in range(200):
+            lim.check("inbound", "flood", now=5000.0 + stamp)
+        entry = lim.buckets["inbound"]["flood"]
+        self.assertLessEqual(len(entry["refused"]), 32)
+        self.assertLessEqual(len(entry["codes"]), 32)
+
+    def test_bad_config_refuses_by_name_and_alerts(self):
+        self.write_config({"inbound_per_minute": 0})
+        events = self._capture_alerts()
+        ok, code = rate_limit.default.check("inbound", "eve", now=6000.0)
+        self.assertFalse(ok)
+        self.assertEqual(code, "rate-limit-config-invalid")
+        self.assertEqual([e for e in events
+                          if e.get("code") == "rate-limit-config-invalid"], events)
+        self.assertEqual(rate_limit.default.counters["rate-limit-config-invalid"], 1)
 
 
 ACP_WRAPPER = """

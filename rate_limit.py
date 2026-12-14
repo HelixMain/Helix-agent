@@ -17,10 +17,13 @@ refuses separately). A registry that exists but carries an invalid
 ``rate_limits`` section fails closed as ``rate-limit-config-invalid``.
 
 State is in-process only and bounded: timestamps older than the window
-are pruned, refusal stamps are capped, and identities beyond
-``max_identities`` evict the least recently seen. Refusals write a
-receipt (subject hash only, never message text) and a counter, and go
-to the alert sink as structured fields only.
+are pruned, refusal stamps (and the codes seen) are capped, and
+identities beyond ``max_identities`` evict the least recently seen.
+Refusals write a receipt (subject hash only, never message text) and a
+counter, and go to the alert sink as structured fields only. Once the
+threshold trips, one ``abuse-detected`` alert is emitted per actor per
+window; later refusals inside that window keep the receipt and stay
+silent, so an alert is never duplicated.
 """
 import hashlib
 import logging
@@ -46,6 +49,7 @@ _CAPS = {"inbound_per_minute": 100000, "tool_per_minute": 100000,
          "window_seconds": 86400, "abuse_threshold": 100000,
          "max_identities": 100000}
 _MAX_REFUSAL_STAMPS = 32
+_MAX_CODE_STAMPS = 32
 
 
 class RateLimitConfigError(RuntimeError):
@@ -108,8 +112,7 @@ class Limiter:
     def identity_count(self) -> int:
         return sum(len(b) for b in self.buckets.values())
 
-    def _refuse(self, kind, identity, code, limits):
-        self.counters[code] = self.counters.get(code, 0) + 1
+    def _receipt(self, kind, identity, code):
         subject = _hash(identity)
         try:
             import helix_runtime as runtime
@@ -119,15 +122,68 @@ class Limiter:
                 "count": self.counters[code]})
         except Exception:
             pass
+        return subject
+
+    def _emit(self, event):
         try:
             import alerts
-            alerts.AlertSink().emit({
-                "alert": "rate-limit", "kind": kind, "code": code,
-                "count": self.counters[code], "hash": subject})
+            alerts.AlertSink().emit(event)
         except Exception:
             pass
+
+    def _refuse(self, kind, identity, code, limits):
+        """A refusal with no per-actor state (config invalid)."""
+        self.counters[code] = self.counters.get(code, 0) + 1
+        subject = self._receipt(kind, identity, code)
+        self._emit({"alert": "rate-limit", "kind": kind, "code": code,
+                    "count": self.counters[code], "hash": subject})
         log.error("ALERT rate-limit refused kind=%s reason=%s subject=%s",
                   kind, code, subject[:12])
+        return False, code
+
+    def _refuse_actor(self, kind, identity, entry, code, now, limits):
+        """Record one refusal; escalate to *one* abuse alert per window.
+
+        The refusal stamp, the code seen and the alert time all live in the
+        actor's bucket, so the state stays bounded and a second offence in
+        the same window only writes a receipt, never a duplicate alert.
+        """
+        window = limits["window_seconds"]
+        entry["refused"].append(now)
+        while len(entry["refused"]) > _MAX_REFUSAL_STAMPS:
+            entry["refused"].popleft()
+        entry["codes"].append((now, code))
+        while len(entry["codes"]) > _MAX_CODE_STAMPS:
+            entry["codes"].popleft()
+        if len(entry["refused"]) >= limits["abuse_threshold"]:
+            code = CODE_ABUSE
+        self.counters[code] = self.counters.get(code, 0) + 1
+        subject = self._receipt(kind, identity, code)
+        alert = True
+        if code == CODE_ABUSE:
+            last = entry.get("alerted_at")
+            alert = last is None or now - last > window
+            if alert:
+                entry["alerted_at"] = now
+        if alert:
+            event = {"alert": "rate-limit", "kind": kind, "code": code,
+                     "count": self.counters[code], "hash": subject}
+            if code == CODE_ABUSE:
+                seen = sorted({c for stamp, c in entry["codes"]
+                               if now - stamp <= window})
+                event = {"alert": "abuse-detected", "kind": kind,
+                         "code": code, "hash": subject,
+                         "count": len(entry["refused"]),
+                         "allowed": len(entry["ok"]),
+                         "codes": ",".join(seen)}
+            self._emit(event)
+            log.error("ALERT rate-limit refused kind=%s reason=%s subject=%s",
+                      kind, code, subject[:12])
+        else:
+            # Duplicate suppression: the receipt above is the audit trail,
+            # the log does not repeat the same alert inside one window.
+            log.info("rate-limit refusal recorded kind=%s reason=%s subject=%s",
+                     kind, code, subject[:12])
         return False, code
 
     def check(self, kind: str, identity: str, *, now=None) -> tuple[bool, str]:
@@ -148,25 +204,24 @@ class Limiter:
         bucket = self.buckets[kind]
         entry = bucket.get(identity)
         if entry is None:
-            entry = {"ok": deque(), "refused": deque()}
+            entry = {"ok": deque(), "refused": deque(), "codes": deque(),
+                     "alerted_at": None}
             bucket[identity] = entry
         else:
             bucket.move_to_end(identity)
         for stamps in (entry["ok"], entry["refused"]):
             while stamps and now - stamps[0] > window:
                 stamps.popleft()
+        while entry["codes"] and now - entry["codes"][0][0] > window:
+            entry["codes"].popleft()
         while len(bucket) > limits["max_identities"]:
             bucket.popitem(last=False)
         if len(entry["refused"]) >= limits["abuse_threshold"]:
-            return self._refuse(kind, identity, CODE_ABUSE, limits)
+            return self._refuse_actor(kind, identity, entry, CODE_ABUSE,
+                                      now, limits)
         if len(entry["ok"]) >= limit:
-            entry["refused"].append(now)
-            while len(entry["refused"]) > _MAX_REFUSAL_STAMPS:
-                entry["refused"].popleft()
-            code = (CODE_ABUSE
-                    if len(entry["refused"]) >= limits["abuse_threshold"]
-                    else CODE_SENDER)
-            return self._refuse(kind, identity, code, limits)
+            return self._refuse_actor(kind, identity, entry, CODE_SENDER,
+                                      now, limits)
         entry["ok"].append(now)
         return True, "ok"
 

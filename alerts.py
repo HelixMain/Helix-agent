@@ -21,16 +21,21 @@ or a user's words to a channel where they were not expected.
 
 import json
 import logging
+import re
 
 log = logging.getLogger("helix-agent")
 
 CODE_PREFIX = "alert-body-refused:"
+SINK_PREFIX = "alert-sink-unavailable:"
 
 #: Structured fields an alert may carry.
 ALLOWED_KEYS = frozenset({
     "v", "alert", "kind", "task", "task_id", "reason", "code", "cap",
-    "tool", "source", "count", "ts", "hash",
+    "tool", "source", "count", "allowed", "codes", "ts", "hash",
 })
+
+#: ``codes`` is a comma-separated list of refusal codes, never free text.
+CODE_VALUE = re.compile(r"^[a-z0-9-]+(,[a-z0-9-]+)*$")
 
 #: Field names that mean "this is model or user text".
 FREE_TEXT_KEYS = frozenset({
@@ -54,6 +59,9 @@ def check_event(event) -> tuple[bool, str]:
             return False, CODE_PREFIX + "unexpected-field"
         if isinstance(value, (dict, list, tuple)):
             return False, CODE_PREFIX + "unexpected-field"
+        if lower == "codes" and not (isinstance(value, str)
+                                     and CODE_VALUE.match(value)):
+            return False, CODE_PREFIX + "free-text"
         if isinstance(value, str) and len(value) > MAX_VALUE_CHARS:
             return False, CODE_PREFIX + "free-text"
     return True, "ok"
@@ -68,6 +76,11 @@ class AlertSink:
         self.configured = bool(config)
 
     def emit(self, event) -> tuple[bool, str]:
+        if self.kind != "log":
+            # A pager/webhook is an operator decision this runtime does not
+            # invent; a configured transport is refused by name, not faked.
+            log.error("ALERT REFUSED reason=%s%s", SINK_PREFIX, self.kind)
+            return False, SINK_PREFIX + self.kind
         ok, code = check_event(event)
         if not ok:
             log.error("ALERT REFUSED reason=%s", code)

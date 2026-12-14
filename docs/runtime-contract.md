@@ -762,6 +762,23 @@ structured alert-sink event. A refused DM gets no reply (no
 amplification), a refused ACP prompt gets JSON-RPC error `-32029`, and
 a refused tool call never reaches its handler or spends a token.
 
+### Abuse detection
+
+The limiter doubles as the abuse gate. Once an actor's refusals inside
+the window reach `abuse_threshold`, the code escalates to
+`abuse-detected` and **one** named alert is emitted per actor per
+window — a further offence in the same window writes a receipt (and a
+counter) but not a duplicate alert or log line. The alert carries the
+actor hash, the refusal count in the window, the allowed count, and the
+refusal codes seen (`codes`, comma-separated, validated as codes only).
+It carries no credential, token, message body or prompt text. A second
+actor's refusals never suppress or trigger the first actor's alert.
+
+The alert sink is **log-only** (`alerts.AlertSink`, `kind: log`). A
+configured non-log transport (webhook, pager) is refused by name as
+`alert-sink-unavailable:<kind>`; wiring a pager is an operator decision
+this runtime does not invent.
+
 ### Honest limits
 
 - **In-process only.** Counters live in memory; a restart resets them
@@ -777,4 +794,11 @@ a refused tool call never reaches its handler or spends a token.
   determined rotator is not stopped at the network edge — that belongs
   to the relay/host, not this runtime.
 - **No persistence of strikes.** Abuse escalation decays with the
-  window; there is no long-term reputation store.
+  window; there is no long-term reputation store, and the "one alert
+  per window" state (`alerted_at`, refusal stamps and codes seen) is
+  in-process memory that a restart forgets. A restart mid-window can
+  therefore re-alert the same actor once.
+- **Log-only alerts.** "Alerted" means the line is in the process log
+  until an operator attaches a log shipper. No pager, webhook, chat or
+  DM transport exists here, and a configured non-log sink is refused
+  rather than faked. Text from a DM or ACP body never reaches the sink.
