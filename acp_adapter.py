@@ -20,6 +20,7 @@ import sys
 import threading
 
 import agent
+import helix_runtime as runtime
 
 PROTOCOL_VERSION = 1
 AGENT_NAME = "helix-agent"
@@ -51,6 +52,7 @@ class AcpSession:
         self.cwd = cwd
         self.cancelled = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.steps_used = 0
 
 
 class AcpServer:
@@ -222,6 +224,18 @@ class AcpServer:
             # fs/*, terminal/*, and any unknown method.
             await self._respond_error(req_id, METHOD_NOT_FOUND, "Method not found")
 
+    async def _cap_stop(self, session: AcpSession, req_id, text: str) -> None:
+        """Surface a cap stop as ordinary agent text, then stop the turn."""
+        await self._notify("session/update", {
+            "sessionId": session.id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg_" + secrets.token_hex(4),
+                "content": {"type": "text", "text": text},
+            },
+        })
+        await self._respond(req_id, {"stopReason": "refusal"})
+
     async def _run_prompt(self, session: AcpSession, req_id, text: str) -> None:
         try:
             async with session.lock:
@@ -231,20 +245,43 @@ class AcpServer:
                 # keyed by the agent pubkey, so ACP history stays separate
                 # from any DM sender's history.
                 sender = agent.PUB_HEX
-                messages = agent.get_context(sender) + [{"role": "user", "content": text}]
+                # Execution limits (Wave 1): the session is the task; steps
+                # accumulate across its prompts and the receipt records how
+                # every prompt stopped.
+                budget = runtime.TaskBudget(
+                    runtime.short_id(session.id),
+                    "acp",
+                    conversation=agent.conversation_slug(sender),
+                    steps_used=session.steps_used,
+                )
                 try:
-                    reply = await self.llm_caller(messages)
+                    budget.step("model")
+                    session.steps_used = budget.steps_used
+                    messages = agent.get_context(sender) + [{"role": "user", "content": text}]
+                    reply = await asyncio.wait_for(
+                        self.llm_caller(messages), timeout=budget.remaining())
+                except asyncio.TimeoutError:
+                    budget.finish("time_cap", "model call exceeded task time limit")
+                    await self._cap_stop(session, req_id, agent.cap_reply("time", budget))
+                    return
+                except runtime.CapExceeded as exc:
+                    budget.finish_from_error(exc)
+                    await self._cap_stop(session, req_id, agent.cap_reply(exc.cap, budget))
+                    return
                 except Exception:
+                    budget.finish("error", "llm caller failed")
                     if session.cancelled.is_set():
                         await self._respond(req_id, {"stopReason": "cancelled"})
                     else:
                         await self._respond_error(req_id, INTERNAL_ERROR, "Internal error")
                     return
                 if session.cancelled.is_set():
+                    budget.finish("cancelled", "client cancelled")
                     await self._respond(req_id, {"stopReason": "cancelled"})
                     return
                 agent.store_turn(sender, "user", text)
                 agent.store_turn(sender, "assistant", reply)
+                budget.finish("completed", "prompt")
                 await self._notify("session/update", {
                     "sessionId": session.id,
                     "update": {

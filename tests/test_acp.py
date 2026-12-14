@@ -207,13 +207,15 @@ class AcpAdapterTests(unittest.TestCase):
         self._clients.append(client)
         return client
 
-    def _spawn_wrapped(self, fake_mode=None):
+    def _spawn_wrapped(self, fake_mode=None, updates=None):
         wrapper = self._tmp_path("fake_acp_adapter.py")
         pathlib.Path(wrapper).write_text(WRAPPER_CODE)
         env = self._base_env()
         env["ACP_TEST_MEMORY_LOG"] = self._tmp_path("memory-writes.jsonl")
+        env["HELIX_RECEIPTS_PATH"] = self._tmp_path("receipts.jsonl")
         if fake_mode:
             env["ACP_TEST_FAKE_MODE"] = fake_mode
+        env.update(updates or {})
         return self._spawn([sys.executable, wrapper], env)
 
     def _spawn_direct(self, updates=None, remove=()):
@@ -293,6 +295,31 @@ class AcpAdapterTests(unittest.TestCase):
         self.assertIn("result", resp, resp)
         self.assertEqual(resp["result"]["stopReason"], "cancelled")
         self.assertEqual(client.message_chunks(session_id), [])
+
+    def test_step_cap_refuses_with_receipt(self):
+        client = self._spawn_wrapped(updates={"HELIX_TASK_MAX_STEPS": "1"})
+        self.assertIn("result", self._initialize(client))
+        new = client.request("session/new", {"cwd": self._tmp, "mcpServers": []})
+        session_id = new["result"]["sessionId"]
+        first = client.request("session/prompt", {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "first turn"}],
+        })
+        self.assertEqual(first["result"]["stopReason"], "end_turn")
+        second = client.request("session/prompt", {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "second turn"}],
+        })
+        self.assertEqual(second["result"]["stopReason"], "refusal")
+        chunks = client.message_chunks(session_id)
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("step limit", chunks[-1])
+        receipts = [json.loads(line) for line in
+                    pathlib.Path(self._tmp_path("receipts.jsonl")).read_text().splitlines() if line.strip()]
+        self.assertEqual([r["status"] for r in receipts], ["completed", "step_cap"])
+        self.assertEqual(receipts[-1]["transport"], "acp")
+        self.assertEqual(receipts[-1]["steps_used"], 1)
+        self.assertEqual(receipts[-1]["max_steps"], 1)
 
     def test_bad_identity_fails_closed(self):
         client = self._spawn_direct(remove=("HELIX_NSEC_HEX", "HELIX_PUBKEY_HEX"))

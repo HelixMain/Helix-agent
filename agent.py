@@ -22,6 +22,8 @@ import httpx
 import websockets
 import minipae
 
+import helix_runtime as runtime
+
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
 RELAY_WS        = os.environ.get("HELIX_RELAY_WS", "wss://omokoda.duckdns.org:3443/relay")
@@ -598,6 +600,15 @@ def handle_call_signal(sender_pubkey: str, signal: dict) -> str:
             "Text chat is available. How can I help?")
 
 
+def cap_reply(cap: str, budget) -> str:
+    """Plain-language stop message for a task that hit an execution cap."""
+    if cap == "time":
+        return ("I stopped this task because it reached its time limit "
+                f"({budget.max_seconds}s). The stop was recorded. Ask again to continue.")
+    return ("I stopped this task because it reached its step limit "
+            f"({budget.max_steps} actions). The stop was recorded. Ask again to continue.")
+
+
 def build_dm_filter(since: int) -> dict:
     return {
         "kinds": sorted({4, 1059} | set(CALL_SIGNAL_KINDS)),
@@ -780,9 +791,32 @@ async def handle_event(ws, event: dict):
         reply_text = handle_call_signal(real_sender, signal)
         log.info("Call-signal path (via DM) — type=%s call_id=%s", signal["type"], signal.get("call_id"))
     else:
-        store_turn(real_sender, "user", plaintext)
-        reply_text = await call_llm(get_context(real_sender))
-        store_turn(real_sender, "assistant", reply_text)
+        # Execution limits (Wave 1): one DM event is one task. The budget
+        # counts the model action and bounds the await; whatever way it
+        # stops, a receipt is written so a cap stop is auditable.
+        budget = runtime.TaskBudget(
+            runtime.short_id(event.get("id") or ""),
+            "nostr-dm",
+            conversation=conversation_slug(real_sender),
+            max_seconds=runtime.task_max_seconds(),
+            max_steps=runtime.task_max_steps(),
+        )
+        try:
+            budget.step("model")
+            store_turn(real_sender, "user", plaintext)
+            reply_text = await asyncio.wait_for(
+                call_llm(get_context(real_sender)), timeout=budget.remaining())
+            store_turn(real_sender, "assistant", reply_text)
+        except asyncio.TimeoutError:
+            budget.finish("time_cap", "model call exceeded task time limit")
+            reply_text = cap_reply("time", budget)
+            log.error("ALERT: task %s hit its time cap (%ds)", budget.task_id, budget.max_seconds)
+        except runtime.CapExceeded as exc:
+            budget.finish_from_error(exc)
+            reply_text = cap_reply(exc.cap, budget)
+            log.error("ALERT: task %s hit its %s cap", budget.task_id, exc.cap)
+        else:
+            budget.finish("completed")
 
     try:
         reply_ev = build_reply_event(real_sender, reply_text)

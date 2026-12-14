@@ -50,11 +50,36 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_AUTH_REJECT_LIMIT` | `3` | Relay AUTH rejections before stopping with an ALERT log and exit 1. |
 | `HELIX_RECONNECT_BACKOFF_SEC` | `5` | Initial reconnect backoff, seconds. |
 | `HELIX_RECONNECT_BACKOFF_MAX_SEC` | `120` | Reconnect backoff cap, seconds. |
+| `HELIX_TASK_MAX_SECONDS` | `300` | Per-task wall-clock cap (DM event, ACP prompt). The task stops with a receipt. |
+| `HELIX_TASK_MAX_STEPS` | `12` | Per-task agent-action (model/tool step) cap. An ACP session's steps accumulate across its prompts. |
+| `HELIX_RECEIPTS_PATH` | `<state dir>/receipts.jsonl` | Append-only task receipt log (owner-only, mode 0600). |
+| `HELIX_STATE_DIR` | `<log directory>/helix-state` | Directory for receipts and on-disk task/session state. |
 
 Non-env constants provisioning cannot change yet (model port is a
 later tranche): OmniRouter base URL, key file path, and model id are
 code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
 `MODEL`), not env vars.
+
+## Execution limits and receipts
+
+- A *task* is one DM event or one ACP session. ACP steps accumulate across
+  the session's prompts, so `HELIX_TASK_MAX_STEPS` bounds the whole
+  session, not one message.
+- Time is checked before every step and bounds the model await
+  (`asyncio.wait_for` with the remaining budget); a task already out of
+  time cannot buy another action.
+- Every task stop writes exactly one receipt line to `HELIX_RECEIPTS_PATH`,
+  including cap stops. Status values: `completed`, `time_cap`,
+  `step_cap`, `cancelled`, `error`, `interrupted`.
+- A cap stop is user-visible, not silent: the DM gets a plain reply and
+  the ACP turn ends with `stopReason: "refusal"` plus an agent text chunk.
+  Logs carry an `ALERT` line with the task id (a hash) and the cap.
+- Receipt fields: version, receipt type, task id (SHA-256 prefix, never
+  the raw event/session id), transport, conversation slug, identity hash,
+  status, short detail, steps used/cap, elapsed seconds/cap, start/end
+  wall timestamps. Never message bodies, prompts, credentials or model
+  output. File is created mode 0600; append failures log and degrade,
+  they do not crash the chat path.
 
 ## Dedup store
 
