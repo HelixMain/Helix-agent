@@ -694,3 +694,38 @@ asks for `llm.chat`; `call_llm(capability="llm.json")` asks for JSON.
 enabled) and never used to choose a provider, cap a call, or bill anything.
 Billing is out of scope for this runtime: it has no quota source and no way to
 verify a price. See `docs/registry-config.md`.
+
+## Clean install, upgrade and failure recovery (§14, proven)
+
+`tests/test_install_recovery.py` is the executable version of this section;
+it was run from a brand-new venv on this box, not the shared interpreter.
+
+```bash
+python3 -m venv /tmp/helix-venv-check
+/tmp/helix-venv-check/bin/python -m pip install -r requirements.txt  # httpx==0.28.1, websockets==17.3
+PYTHONPATH=/workspace/agent-mesh-suite/minipae /tmp/helix-venv-check/bin/python -m unittest discover -s tests
+```
+
+`minipae` is a sibling checkout, not a PyPI package, so it is deliberately
+absent from `requirements.txt`; its checkout directory goes on `PYTHONPATH`
+(on this box `/workspace/agent-mesh-suite/minipae`, where `minipae.py` lives;
+a sibling `repos/minipae` namespace dir without `pubkey_from_secret` does
+not work). Dev deps are none (`requirements-dev.txt`).
+
+**Upgrade:** point `HELIX_STATE_DIR` at the existing state dir (dedup store
+at `HELIX_DEDUP_PATH`, `tool-history/`, `approvals.json`, `registry.json`,
+`receipts.jsonl`) and start the new head. Proven: identity hash unchanged,
+dedup replay refused after restart, tool history and approvals intact, and
+sandbox refusals still fire (`sandbox-path-outside-root`,
+`sandbox-egress-no-allowlist`) with receipts and no handler call.
+
+**Failure recovery (named, not silent):** missing registry → `--health`
+exits non-zero naming `registry` with no traceback; an approvals inbox this
+process could write → refused as `writable-by-agent-uid` with an
+`approval-inbox` receipt and `{}` handed back; an unreachable relay → the
+opt-in live test is *skipped* (`HELIX_LIVE_RELAY` unset), never counted ok.
+
+**Ports/network:** helix-agent binds no local listener. Outbound only:
+relays (`wss://nos.lol`, `wss://relay.primal.net`), provider APIs, and
+minipae memory relays when configured. The suite itself binds loopback
+sockets in MCP/sandbox tests.
