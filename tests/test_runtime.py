@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -393,7 +394,7 @@ class DurableHistoryTests(unittest.TestCase):
             "agent.store_turn(%r, 'user', 'gamma'); "
             "print('written')" % (pub(3), pub(3), pub(3))
         )
-        first = __import__("subprocess").run(
+        first = subprocess.run(
             [sys.executable, "-c", write_code], cwd=str(REPO_ROOT), env=env,
             capture_output=True, text=True, timeout=60)
         self.assertEqual(first.returncode, 0, first.stderr[-2000:])
@@ -401,7 +402,7 @@ class DurableHistoryTests(unittest.TestCase):
             "import json, agent; "
             "print(json.dumps(agent.get_context(%r)))" % pub(3)
         )
-        second = __import__("subprocess").run(
+        second = subprocess.run(
             [sys.executable, "-c", read_code], cwd=str(REPO_ROOT), env=env,
             capture_output=True, text=True, timeout=60)
         self.assertEqual(second.returncode, 0, second.stderr[-2000:])
@@ -459,7 +460,7 @@ class IdentityContinuityTests(unittest.TestCase):
                 merged.pop(key)
         merged.update(self.env)
         merged.update(env or {})
-        result = __import__("subprocess").run(
+        result = subprocess.run(
             [sys.executable, "-c", code], cwd=str(REPO_ROOT), env=merged,
             capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
@@ -500,7 +501,7 @@ class IdentityContinuityTests(unittest.TestCase):
             if key.startswith("HELIX_") or key.startswith("NIPAE_"):
                 merged.pop(key)
         merged.update(self.env)
-        result = __import__("subprocess").run(
+        result = subprocess.run(
             [sys.executable, "agent.py", "--identity"], cwd=str(REPO_ROOT),
             env=merged, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
