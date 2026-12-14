@@ -424,6 +424,30 @@ Not read by helix-agent (mismatches to route):
 - SID/acting-hash questions are closed by OMO `ee3e8ac` (see Identity
   continuity); nothing is outstanding for provisioning there.
 
+## Agent-to-agent messaging: live relay proof
+
+`tests/test_relay_harness.py` covers the auth-required relay path against a
+local socket. `tests/test_live_relay.py` covers the other half against a real
+public relay: two identities, a signed kind-4 envelope built by
+`agent_messaging.build_agent_message`, published, delivered over a websocket,
+then verified, decrypted and opened by `receive_agent_message` exactly as the
+DM door does it, and answered the same way back. It is skipped unless a relay
+is named:
+
+```
+HELIX_LIVE_RELAY=wss://nos.lol python -m unittest discover -s tests -p "test_live_relay.py" -v
+```
+
+It reads each socket in a background task, because a relay drops a socket that
+stops being read (found the hard way: a sequential read-and-ignore client gets
+closed with 1000 mid-proof). `HELIX_LIVE_DEBUG=1` prints every frame.
+
+Verified on 2025-12-14 from this box: `wss://nos.lol` and
+`wss://relay.primal.net` both complete the round trip. `wss://nostr.wine`
+refuses writes by design (`restricted: sign up …`), `wss://relay.nostr.band`
+resets the connection, and `wss://relay.damus.io` fails the TLS handshake from
+here (wrong version number), so none of those three is evidence of anything.
+
 ## Provider selection and health (Wave 6)
 
 `provider_select.py` walks one slot: primary, then the declared tiers in
