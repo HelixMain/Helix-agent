@@ -1,0 +1,14 @@
+# Runtime dependencies of helix-agent (production).
+#
+# Pinned to the versions the suite and the live relay proof were verified
+# against. Update by re-running the audit, not by floating a minor.
+#
+# Audit: `scripts/dependency_audit.py` (OSV) — 2025-12-14, 0 known
+# advisories for either pin or their transitive set.
+#
+# minipae is a sibling checkout, not a PyPI package (PYTHONPATH points at it),
+# so it is deliberately absent here: it has no version to pin. See
+# docs/security-audit.md.
+
+httpx==0.28.1
+websockets==17.3

@@ -1,0 +1,8 @@
+# Development dependencies of helix-agent (test only).
+#
+# None: the suite is standard-library `unittest` plus the production deps, so a
+# dev install is `pip install -r requirements.txt` and nothing else. The file
+# exists so the audit can report dev=0 explicitly instead of leaving a reader
+# to wonder whether it was forgotten.
+
+-r requirements.txt
