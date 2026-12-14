@@ -393,6 +393,21 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
   fail-open-to-RAM exception; provisioning should treat repeated
   memory warnings as a relay/config fault.
 
+### One reason per report
+
+A code path that can end for two different reasons must say which one it was,
+or the log becomes a rumour. Two cases fixed here and worth remembering:
+
+- A model call that asked for `llm.chat` and then failed every attempt on
+  timeouts used to report `PORT_UNSUPPORTED_CAPABILITY`. It now reports
+  `PORT_PROVIDER_ERROR`, and says "capability" only when a capability is what
+  blocked the call.
+- Health keeps `ok` ("nothing failed") apart from `complete` ("everything was
+  checked"), so a run of skips cannot read as a verified deployment.
+
+The rule when adding a refusal or a summary: name the cause a reader can act on,
+and never let a green word cover two different situations.
+
 ## OMO/OpenBot emitted names — mismatch list (for Bino to route)
 
 Wired as fallbacks in helix-agent:
@@ -442,11 +457,35 @@ It reads each socket in a background task, because a relay drops a socket that
 stops being read (found the hard way: a sequential read-and-ignore client gets
 closed with 1000 mid-proof). `HELIX_LIVE_DEBUG=1` prints every frame.
 
-Verified on 2025-12-14 from this box: `wss://nos.lol` and
-`wss://relay.primal.net` both complete the round trip. `wss://nostr.wine`
-refuses writes by design (`restricted: sign up …`), `wss://relay.nostr.band`
-resets the connection, and `wss://relay.damus.io` fails the TLS handshake from
-here (wrong version number), so none of those three is evidence of anything.
+### Relay attempts (2025-12-14)
+
+| Relay | Result |
+| --- | --- |
+| `wss://nos.lol` | round trip complete (re-run twice, and independently by Bino) |
+| `wss://relay.primal.net` | round trip complete |
+| `wss://relay.snort.social` | round trip complete |
+| `wss://nostr.wine` | refused writes: `restricted: sign up at https://nostr.wine …` |
+| `wss://relay.nostr.band` | connection reset (`ConnectionResetError`; HTTPS also times out) |
+| `wss://relay.damus.io` | TLS handshake fails from this box (`wrong version number`) |
+
+The last three prove nothing about the message path: two are relay-side or
+egress-side, and one wants a paid account.
+
+### The relay list is deployment data
+
+Decided with Bino, recorded here so nobody has to guess a default:
+
+- **Production pair: `wss://nos.lol` primary, `wss://relay.primal.net`
+  fallback.** Both completed a round trip, from this box and independently.
+- `wss://relay.snort.social` is a documented **third option**, never a default.
+- **`wss://nostr.wine` is not a default.** It requires a paid account, which is
+  a user decision; a runtime must not inherit that cost silently.
+
+Today the door reads one URL from `HELIX_RELAY_WS`. When a relay list becomes
+configurable through the registry, it belongs in the slot's opaque `relays`
+field and is **deployment data, not a code default**: no relay name should be
+baked into a module, and a registry that names relays should have them used as
+written, not merged with a built-in pair.
 
 ## Provider selection and health (Wave 6)
 
