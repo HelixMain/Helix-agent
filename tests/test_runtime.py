@@ -180,6 +180,10 @@ class DmExecutionLimitTests(unittest.IsolatedAsyncioTestCase):
         self._orig_card_id = agent.MEMORY_CARD_ID
         self._orig_namespace_env = agent._MEMORY_NAMESPACE_ENV
         self._orig_enabled = agent.MEMORY_ENABLED
+        self._orig_history = agent.HISTORY_PATH
+        self._orig_history_enabled = agent.HISTORY_ENABLED
+        agent.HISTORY_PATH = str(pathlib.Path(self.tmp) / "history.jsonl")
+        agent.HISTORY_ENABLED = False  # cap tests do not exercise the journal
         agent._memory_client_override = FakeMemoryClient()
         agent._MEMORY_NAMESPACE_ENV = ""
         agent.MEMORY_CARD_ID = "test-a"
@@ -195,6 +199,8 @@ class DmExecutionLimitTests(unittest.IsolatedAsyncioTestCase):
         agent.MEMORY_CARD_ID = self._orig_card_id
         agent._MEMORY_NAMESPACE_ENV = self._orig_namespace_env
         agent.MEMORY_ENABLED = self._orig_enabled
+        agent.HISTORY_PATH = self._orig_history
+        agent.HISTORY_ENABLED = self._orig_history_enabled
         agent.conversations.clear()
 
     async def test_dm_normal_finish_writes_receipt(self):
@@ -317,6 +323,108 @@ class ApprovalGateTests(unittest.TestCase):
     def test_consequential_list_is_declared(self):
         for action in ("send_message", "payment", "purchase", "delete_data", "publish"):
             self.assertIn(action, runtime.CONSEQUENTIAL_ACTIONS)
+
+
+@requires_runtime
+class DurableHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="helix-history-test-")
+        self.history = str(pathlib.Path(self.tmp) / "history.jsonl")
+        self._env = mock.patch.dict(os.environ, {
+            "HELIX_HISTORY_PATH": self.history,
+            "HELIX_MEMORY": "0",
+        })
+        self._env.start()
+        self._orig_history = agent.HISTORY_PATH
+        self._orig_history_enabled = agent.HISTORY_ENABLED
+        self._orig_memory_enabled = agent.MEMORY_ENABLED
+        agent.HISTORY_PATH = self.history
+        agent.HISTORY_ENABLED = True
+        agent.MEMORY_ENABLED = False  # journal alone must recover history
+        agent.conversations.clear()
+
+    def tearDown(self):
+        self._env.stop()
+        agent.HISTORY_PATH = self._orig_history
+        agent.HISTORY_ENABLED = self._orig_history_enabled
+        agent.MEMORY_ENABLED = self._orig_memory_enabled
+        agent.conversations.clear()
+
+    def test_order_preserved_after_ram_clear(self):
+        turns = [("user", "one"), ("assistant", "two"),
+                 ("user", "three"), ("assistant", "four")]
+        for role, content in turns:
+            agent.store_turn(pub(3), role, content)
+        agent.conversations.clear()
+        self.assertEqual(agent.get_context(pub(3)),
+                         [{"role": r, "content": c} for r, c in turns])
+        # Per-sender isolation: another sender's journal stays separate.
+        agent.store_turn(pub(4), "user", "other sender")
+        agent.conversations.clear()
+        self.assertEqual([t["content"] for t in agent.get_context(pub(3))],
+                         ["one", "two", "three", "four"])
+
+    def test_journal_file_is_owner_only_and_ordered(self):
+        agent.store_turn(pub(3), "user", "alpha")
+        agent.store_turn(pub(3), "assistant", "beta")
+        path = pathlib.Path(self.history)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        self.assertEqual([r["role"] for r in records], ["user", "assistant"])
+        self.assertEqual([r["seq"] for r in records], [1, 2])
+
+    def test_replay_after_real_process_restart(self):
+        env = dict(os.environ)
+        env.update({
+            "HELIX_MEMORY": "0",
+            "HELIX_HISTORY": "1",
+            "HELIX_HISTORY_PATH": self.history,
+            "HELIX_LOG_PATH": str(pathlib.Path(self.tmp) / "agent.log"),
+            "HELIX_DEDUP_PATH": str(pathlib.Path(self.tmp) / "seen.json"),
+            "HELIX_STATE_DIR": str(pathlib.Path(self.tmp) / "state"),
+            "HELIX_CARD": "",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        write_code = (
+            "import json, agent; "
+            "agent.store_turn(%r, 'user', 'alpha'); "
+            "agent.store_turn(%r, 'assistant', 'beta'); "
+            "agent.store_turn(%r, 'user', 'gamma'); "
+            "print('written')" % (pub(3), pub(3), pub(3))
+        )
+        first = __import__("subprocess").run(
+            [sys.executable, "-c", write_code], cwd=str(REPO_ROOT), env=env,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 0, first.stderr[-2000:])
+        read_code = (
+            "import json, agent; "
+            "print(json.dumps(agent.get_context(%r)))" % pub(3)
+        )
+        second = __import__("subprocess").run(
+            [sys.executable, "-c", read_code], cwd=str(REPO_ROOT), env=env,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(second.returncode, 0, second.stderr[-2000:])
+        recovered = json.loads(second.stdout.strip().splitlines()[-1])
+        self.assertEqual(recovered, [
+            {"role": "user", "content": "alpha"},
+            {"role": "assistant", "content": "beta"},
+            {"role": "user", "content": "gamma"},
+        ])
+
+    def test_journal_stays_bounded(self):
+        env = mock.patch.dict(os.environ, {
+            "HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION": "2",
+            "HELIX_HISTORY_MAX_BYTES": "1024",
+        })
+        with env:
+            for index in range(5):
+                agent.store_turn(pub(3), "user" if index % 2 == 0 else "assistant",
+                                 "turn-%d" % index)
+            turns = runtime.history_turns(agent.conversation_slug(pub(3)),
+                                          path=self.history)
+        self.assertLessEqual(len(turns), 2)
+        self.assertEqual(turns[-1]["content"], "turn-4")
+        self.assertLess(pathlib.Path(self.history).stat().st_size, 4096)
 
 
 if __name__ == "__main__":

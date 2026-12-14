@@ -92,6 +92,12 @@ MAX_INFLIGHT_EVENTS      = _env_int("HELIX_MAX_INFLIGHT_EVENTS", 8)
 # escape-hatch override only; default is always the contract value.
 # HELIX_MEMORY=0 disables persistence (RAM fallback).
 MEMORY_ENABLED        = os.environ.get("HELIX_MEMORY", "1").lower() not in {"0", "false", "no"}
+# Local durable conversation journal (Wave 1, item 4): append-only ordered
+# copy beside the other runtime state, used to recover history when minipae
+# is unreachable. Card-namespace minipae memory remains the shared source
+# of truth for all doors. HELIX_HISTORY=0 disables the journal.
+HISTORY_ENABLED       = os.environ.get("HELIX_HISTORY", "1").lower() not in {"0", "false", "no"}
+HISTORY_PATH          = os.environ.get("HELIX_HISTORY_PATH", "")
 _MEMORY_NAMESPACE_ENV = os.environ.get("HELIX_MEMORY_NAMESPACE", "")
 # HELIX_MEMORY_RELAYS primary; NIPAE_RELAYS (OMO/OpenBot provisioning)
 # accepted as fallback for the minipae memory client only — the DM
@@ -360,21 +366,42 @@ def _save_persisted_turns(sender_pubkey: str, turns: list[dict]) -> bool:
 
 
 def get_context(sender_pubkey: str) -> list[dict]:
+    slug = conversation_slug(sender_pubkey)
     if MEMORY_ENABLED:
         persisted = _load_persisted_turns(sender_pubkey)
         if persisted:
+            # Keep the local journal in step with the shared store the first
+            # time we see this conversation (e.g. after minipae came back).
+            if HISTORY_ENABLED and not runtime.history_turns(slug, path=HISTORY_PATH or None, limit=MAX_HISTORY):
+                for turn in persisted:
+                    runtime.history_append(slug, turn["role"], turn["content"],
+                                           path=HISTORY_PATH or None)
             # Reseed the RAM cache from the persisted head (post-restart /
             # voice-surface recall of text history uses this same path).
             dq = conversations[sender_pubkey]
             dq.clear()
             dq.extend(persisted)
             return persisted[-CONTEXT_TURNS:]
+    # Memory disabled or unreachable: recover from the local journal so a
+    # restart does not lose the thread; RAM is the last resort.
+    if HISTORY_ENABLED:
+        journal = runtime.history_turns(slug, path=HISTORY_PATH or None, limit=MAX_HISTORY)
+        if journal:
+            dq = conversations[sender_pubkey]
+            dq.clear()
+            dq.extend(journal)
+            return journal[-CONTEXT_TURNS:]
     return list(conversations[sender_pubkey])[-CONTEXT_TURNS:]
 
 
 def store_turn(sender_pubkey: str, role: str, content: str):
     turn = {"role": role, "content": content}
     conversations[sender_pubkey].append(turn)
+    # Local durable journal first: this copy survives restarts even when
+    # minipae is unavailable, and keeps turn order for replay.
+    if HISTORY_ENABLED:
+        runtime.history_append(conversation_slug(sender_pubkey), role, content,
+                               path=HISTORY_PATH or None)
     if not MEMORY_ENABLED:
         return
     persisted = _load_persisted_turns(sender_pubkey)

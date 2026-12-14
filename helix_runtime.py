@@ -397,3 +397,137 @@ def save_session_state(state: dict) -> bool:
 
 def load_session_state(session_id: str) -> dict | None:
     return load_state("sessions", session_id)
+
+
+# ── Durable conversation journal (local, ordered) ───────────────────────────
+# The card-namespace minipae store stays the shared source of truth for
+# all doors. This append-only local journal is helix-agent's own recovery
+# copy: if minipae is unreachable after a restart, the conversation can
+# still be rebuilt in order. Bounded by size/turns per conversation.
+def history_path() -> Path:
+    override = os.environ.get("HELIX_HISTORY_PATH", "").strip()
+    return Path(override) if override else state_dir() / "history.jsonl"
+
+
+def history_max_bytes() -> int:
+    return _env_int("HELIX_HISTORY_MAX_BYTES", 2_000_000, minimum=1024)
+
+
+def history_max_turns() -> int:
+    return _env_int("HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION", 200)
+
+
+def _read_history(path: Path) -> list[dict]:
+    try:
+        raw = path.read_text().splitlines()
+    except OSError:
+        return []
+    records = []
+    for line in raw:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and isinstance(record.get("conversation"), str)
+                and isinstance(record.get("content"), str)
+                and record.get("role") in ("user", "assistant")):
+            records.append(record)
+    return records
+
+
+def _next_seq(records: list[dict], conversation: str) -> int:
+    highest = 0
+    for record in records:
+        if record.get("conversation") == conversation:
+            seq = record.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                highest = max(highest, seq)
+    return highest + 1
+
+
+def _write_history(path: Path, records: list[dict]) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w") as fh:
+            for record in records:
+                fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        return True
+    except OSError as exc:
+        log.warning("runtime: could not rewrite history: %s", type(exc).__name__)
+        return False
+
+
+def history_append(conversation: str, role: str, content: str, *,
+                   path: str | Path | None = None) -> dict | None:
+    """Append one turn; returns the stored record (or None on failure)."""
+    target = Path(path) if path else history_path()
+    records = _read_history(target)
+    record = {
+        "v": 1,
+        "seq": _next_seq(records, conversation),
+        "ts": round(time.time(), 3),
+        "conversation": conversation,
+        "role": role,
+        "content": content,
+    }
+    if not _append_jsonl(target, record):
+        return None
+    # Compact when the per-conversation turn cap or the byte cap is hit.
+    try:
+        conversation_turns = sum(
+            1 for r in records if r.get("conversation") == conversation) + 1
+        if (conversation_turns > history_max_turns()
+                or target.stat().st_size > history_max_bytes()):
+            compact_history(path=target)
+    except OSError:
+        pass
+    return record
+
+
+def history_turns(conversation: str, *, path: str | Path | None = None,
+                  limit: int | None = None) -> list[dict]:
+    """Ordered turns for one conversation (seq order, duplicate seq once)."""
+    target = Path(path) if path else history_path()
+    seen = set()
+    turns = []
+    for record in sorted(_read_history(target), key=lambda r: (
+            r.get("seq") if isinstance(r.get("seq"), int) else 0, r.get("ts") or 0)):
+        if record.get("conversation") != conversation:
+            continue
+        seq = record.get("seq")
+        key = seq if isinstance(seq, int) and not isinstance(seq, bool) else None
+        if key is not None and key in seen:
+            continue
+        if key is not None:
+            seen.add(key)
+        turns.append({"role": record["role"], "content": record["content"]})
+    if limit is not None:
+        turns = turns[-limit:] if limit > 0 else []
+    return turns
+
+
+def compact_history(*, path: str | Path | None = None,
+                    max_turns: int | None = None, max_bytes: int | None = None) -> int:
+    """Keep the newest turns per conversation; returns records kept."""
+    target = Path(path) if path else history_path()
+    max_turns = history_max_turns() if max_turns is None else max_turns
+    max_bytes = history_max_bytes() if max_bytes is None else max_bytes
+    records = _read_history(target)
+    kept = []
+    by_conversation: dict[str, list[dict]] = {}
+    for record in records:
+        by_conversation.setdefault(record["conversation"], []).append(record)
+    for conversation, items in by_conversation.items():
+        items.sort(key=lambda r: (r.get("seq") if isinstance(r.get("seq"), int) else 0,
+                                  r.get("ts") or 0))
+        kept.extend(items[-max_turns:])
+    kept.sort(key=lambda r: (r.get("ts") or 0, r.get("seq") or 0))
+    # If still too large, drop oldest whole conversations' oldest turns
+    # until the serialised size fits (keeps ordering for what remains).
+    while kept and len(json.dumps(kept)) > max_bytes:
+        kept.pop(0)
+    _write_history(target, kept)
+    return len(kept)

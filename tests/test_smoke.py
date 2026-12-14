@@ -203,6 +203,10 @@ class ConversationMemoryTests(unittest.TestCase):
         self._orig_card_id = agent.MEMORY_CARD_ID
         self._orig_ns_env = agent._MEMORY_NAMESPACE_ENV
         self._orig_enabled = agent.MEMORY_ENABLED
+        self._orig_history = agent.HISTORY_PATH
+        self._orig_history_enabled = agent.HISTORY_ENABLED
+        agent.HISTORY_PATH = str(pathlib.Path(tempfile.mkdtemp(prefix="helix-history-")) / "history.jsonl")
+        agent.HISTORY_ENABLED = False  # keep the shared suite free of journal cross-talk
         self.fake = FakeMemoryClient()
         agent._memory_client_override = self.fake
         agent._MEMORY_NAMESPACE_ENV = ""
@@ -217,6 +221,8 @@ class ConversationMemoryTests(unittest.TestCase):
         agent.MEMORY_CARD_ID = self._orig_card_id
         agent._MEMORY_NAMESPACE_ENV = self._orig_ns_env
         agent.MEMORY_ENABLED = self._orig_enabled
+        agent.HISTORY_PATH = self._orig_history
+        agent.HISTORY_ENABLED = self._orig_history_enabled
         agent.conversations.clear()
 
     def test_slug_uses_contract_card_namespace(self):
@@ -288,6 +294,10 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         self._orig_card_id = agent.MEMORY_CARD_ID
         self._orig_ns_env = agent._MEMORY_NAMESPACE_ENV
         self._orig_enabled = agent.MEMORY_ENABLED
+        self._orig_history = agent.HISTORY_PATH
+        self._orig_history_enabled = agent.HISTORY_ENABLED
+        agent.HISTORY_PATH = str(pathlib.Path(tempfile.mkdtemp(prefix="helix-history-")) / "history.jsonl")
+        agent.HISTORY_ENABLED = False  # offline, no journal cross-talk
         agent._memory_client_override = FakeMemoryClient()  # offline, no relay/network
         agent._MEMORY_NAMESPACE_ENV = ""
         agent.MEMORY_CARD_ID = "test-a"
@@ -309,6 +319,8 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.MEMORY_CARD_ID = self._orig_card_id
         agent._MEMORY_NAMESPACE_ENV = self._orig_ns_env
         agent.MEMORY_ENABLED = self._orig_enabled
+        agent.HISTORY_PATH = self._orig_history
+        agent.HISTORY_ENABLED = self._orig_history_enabled
         agent.conversations.clear()
         agent._seen_event_ids.clear()
         agent._last_event_created_at = 0

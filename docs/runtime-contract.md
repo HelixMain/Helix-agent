@@ -56,6 +56,10 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_STATE_DIR` | `<log directory>/helix-state` | Directory for receipts and on-disk task/session state. |
 | `HELIX_APPROVAL_TTL_SEC` | `300` | Lifetime of an issued approval token, seconds. |
 | `HELIX_APPROVAL_STORE` | `<state dir>/used-approvals.json` | Consumed approval-token digests (single use across restarts). |
+| `HELIX_HISTORY` | `1` | Local durable conversation journal on/off (`0`/`false`/`no` disables). |
+| `HELIX_HISTORY_PATH` | `<state dir>/history.jsonl` | Append-only local conversation journal (owner-only). |
+| `HELIX_HISTORY_MAX_BYTES` | `2000000` | Journal size that triggers compaction. |
+| `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION` | `200` | Turns kept per conversation on compaction. |
 
 Non-env constants provisioning cannot change yet (model port is a
 later tranche): OmniRouter base URL, key file path, and model id are
@@ -117,6 +121,26 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   Files are mode 0600 and replaced atomically.
 - Step counts persist with the session, so a resumed session cannot reset
   its `HELIX_TASK_MAX_STEPS` budget.
+
+## Durable conversation history
+
+- Two layers, both per-sender under the same namespace:
+  1. minipae card-namespace store `mem/card/<card_id>/conversations/<sender>`
+     — the shared source of truth other doors (voice) read.
+  2. local journal `HELIX_HISTORY_PATH` — helix-agent's recovery copy.
+- The journal is append-only JSONL with one record per turn:
+  `{v, seq, ts, conversation, role, content}`; `seq` gives strict order
+  inside a conversation, so a replay after restart is identical to the
+  original order. Files are mode 0600, replaced atomically on compaction.
+- Recovery order in `get_context`: minipae first when reachable (and the
+  journal is seeded from it once, so voice-written turns become durable
+  locally too); otherwise journal in `seq` order; RAM deque last. A
+  restart with minipae down still recalls the thread instead of starting
+  empty.
+- Bounded: compaction keeps the newest
+  `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION` turns per conversation and
+  trims oldest records until the file fits `HELIX_HISTORY_MAX_BYTES`.
+  Triggered on turn count or size, whichever comes first.
 
 ## Dedup store
 
