@@ -23,6 +23,7 @@ import time
 
 import agent
 import helix_runtime as runtime
+import lifecycle
 
 PROTOCOL_VERSION = 1
 AGENT_NAME = "helix-agent"
@@ -442,6 +443,9 @@ def _stdin_reader(loop, queue):
 
 async def amain(llm_caller=None) -> int:
     server = AcpServer(llm_caller=llm_caller)
+    agent_id = agent.identity_hash()[:16]
+    lifecycle.install_exit_hooks(agent_id)
+    lifecycle.startup(agent_id, reason="acp-door")
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     threading.Thread(target=_stdin_reader, args=(loop, queue), daemon=True).start()
@@ -463,6 +467,7 @@ async def amain(llm_caller=None) -> int:
             task.cancel()
         if server.prompt_tasks:
             await asyncio.gather(*list(server.prompt_tasks.values()), return_exceptions=True)
+        lifecycle.shutdown("acp-exit", agent=agent_id)
     return 0
 
 

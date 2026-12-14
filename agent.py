@@ -24,6 +24,7 @@ import minipae
 
 import helix_runtime as runtime
 import agent_messaging as messaging
+import lifecycle
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
@@ -1030,6 +1031,8 @@ async def run_agent():
         # ── Subscribe to DMs ──────────────────────────────────────────────
         await ws.send(json.dumps(["REQ", sub_id, dm_filter]))
         log.info("REQ sent — subscribed kinds=%s since=%s for %s...", dm_filter["kinds"], dm_filter["since"], PUB_HEX[:16])
+        # Serving again after a lost session: close the suspended window.
+        lifecycle.resume("relay-subscribed", agent=identity_hash()[:16])
         pending_auth = False
 
         # ── Event loop ────────────────────────────────────────────────────
@@ -1105,6 +1108,7 @@ async def reconnect_loop(run_once, *, max_attempts: int = MAX_RECONNECT_ATTEMPTS
         except Exception as exc:
             attempts += 1
             log.error("Agent session failed (attempt %d/%d): %s", attempts, max_attempts, type(exc).__name__)
+            lifecycle.suspend("relay-session-failed", agent=identity_hash()[:16])
         else:
             duration = monotonic() - started
             if duration >= healthy_session_sec:
@@ -1115,6 +1119,7 @@ async def reconnect_loop(run_once, *, max_attempts: int = MAX_RECONNECT_ATTEMPTS
                 await sleep(backoff)
                 continue
             attempts += 1
+            lifecycle.suspend("relay-session-ended", agent=identity_hash()[:16])
             log.warning("Session ended quickly (attempt %d/%d)", attempts, max_attempts)
         if attempts >= max_attempts:
             log.error("ALERT: giving up after %d failed/short attempts", attempts)
@@ -1125,14 +1130,23 @@ async def reconnect_loop(run_once, *, max_attempts: int = MAX_RECONNECT_ATTEMPTS
 
 async def main():
     _require_keys()
+    # Lifecycle events (Wave 2, section 6): created on first run then
+    # started, and stopped on exit or on SIGTERM/SIGINT, in a persistent
+    # log a supervisor reads as a plain file.
+    agent_id = identity_hash()[:16]
+    lifecycle.install_exit_hooks(agent_id)
+    lifecycle.startup(agent_id, reason="dm-door")
     try:
         finished_cleanly = await reconnect_loop(run_agent)
     except AuthRejectedError as exc:
         log.error("ALERT: helix-agent stopped: %s", exc)
+        lifecycle.shutdown("auth-rejected", agent=agent_id)
         raise SystemExit(1) from exc
     if not finished_cleanly:
         log.error("ALERT: helix-agent stopped after bounded reconnect attempts")
+        lifecycle.shutdown("reconnect-exhausted", agent=agent_id)
         raise SystemExit(1)
+    lifecycle.shutdown("clean-exit", agent=agent_id)
 
 
 if __name__ == "__main__":
