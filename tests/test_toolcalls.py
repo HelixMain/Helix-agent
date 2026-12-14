@@ -247,18 +247,38 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         # No token in the inbox: the gate refuses the malformed (absent) token.
         self.assertEqual(self.tool_receipts()[-1]["reason"], "approval-malformed")
 
-        # Owner mints a token for exactly this action and args.
+        # Owner mints a token for exactly this action and args, but the inbox
+        # is same-uid writable, so it is refused rather than trusted.
         token = agent.approve_action("send_message", {"to": "ann", "text": "hi"})
         self.approvals.write_text(json.dumps({"send_message": token}))
         _ModelHandler.script = [
             {"tool_calls": [tool_call("send_message", {"to": "ann", "text": "hi"},
                                       call_id="call_2")],
              "finish_reason": "tool_calls"},
-            {"content": "sent"},
+            {"content": "still not sent"},
         ]
         _ModelHandler.requests = []
         with _Model() as base:
             reply, _ = await self.run_turn(base, handlers=handlers)
+        self.assertEqual(reply, "still not sent")
+        self.assertEqual(sent, [])
+        records = [json.loads(line) for line in self.receipts.read_text().splitlines()]
+        inbox = [r for r in records if r.get("receipt") == "approval-inbox"]
+        self.assertEqual(inbox[-1]["decision"], "refused")
+        self.assertEqual(inbox[-1]["reason"], "writable-by-agent-uid")
+        self.assertNotIn(str(self.approvals), json.dumps(inbox[-1]))
+
+        # Documented weaker mode: the operator accepts a same-uid inbox.
+        _ModelHandler.script = [
+            {"tool_calls": [tool_call("send_message", {"to": "ann", "text": "hi"},
+                                      call_id="call_3")],
+             "finish_reason": "tool_calls"},
+            {"content": "sent"},
+        ]
+        _ModelHandler.requests = []
+        with mock.patch.dict(os.environ, {"HELIX_APPROVALS_ALLOW_SAME_UID": "1"}):
+            with _Model() as base:
+                reply, _ = await self.run_turn(base, handlers=handlers)
         self.assertEqual(reply, "sent")
         self.assertEqual(sent, [{"to": "ann", "text": "hi"}])
         self.assertEqual(self.tool_receipts()[-1]["decision"], "executed")
@@ -282,6 +302,60 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.write_tools({"echo": ECHO_TOOL}, allow=["echo"])
         specs = toolbelt.load_registry(self.tools_path).tool_specs()
         self.assertEqual([s["function"]["name"] for s in specs], ["echo"])
+
+
+@requires_loop
+class ApprovalsInboxTests(unittest.TestCase):
+    """An approvals inbox the agent can write is not an approval."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="helix-inbox-"))
+        self.path = self.tmp / "approvals.json"
+
+    def test_absent_inbox_is_trusted_but_yields_nothing(self):
+        self.assertEqual(agent.approvals_inbox_status(self.path), (True, "absent"))
+        with mock.patch.dict(os.environ, {"HELIX_APPROVALS_FILE": str(self.path)}):
+            self.assertEqual(agent.approval_tokens(), {})
+
+    def test_same_uid_inbox_is_refused(self):
+        self.path.write_text("{}")
+        os.chmod(self.path, 0o600)
+        trusted, reason = agent.approvals_inbox_status(self.path)
+        self.assertFalse(trusted)
+        self.assertEqual(reason, "writable-by-agent-uid")
+        with mock.patch.dict(os.environ, {"HELIX_APPROVALS_FILE": str(self.path)}):
+            with self.assertLogs("helix-agent", level="ERROR") as logs:
+                self.assertEqual(agent.approval_tokens(), {})
+        self.assertTrue(any("approvals inbox refused" in line for line in logs.output))
+
+    def test_group_or_world_writable_is_refused(self):
+        self.path.write_text("{}")
+        os.chmod(self.path, 0o606)
+        self.assertEqual(agent.approvals_inbox_status(self.path),
+                         (False, "writable-by-group-or-other"))
+
+    def test_documented_opt_in_accepts_a_same_uid_inbox(self):
+        self.path.write_text(json.dumps({"echo": "appr1.1.abc"}))
+        os.chmod(self.path, 0o600)
+        with mock.patch.dict(os.environ,
+                             {"HELIX_APPROVALS_FILE": str(self.path),
+                              "HELIX_APPROVALS_ALLOW_SAME_UID": "1"}):
+            with self.assertLogs("helix-agent", level="WARNING") as logs:
+                tokens = agent.approval_tokens()
+        self.assertEqual(tokens, {"echo": "appr1.1.abc"})
+        self.assertTrue(any("weaker" in line for line in logs.output))
+
+    def test_refusal_never_leaks_the_path(self):
+        self.path.write_text("{}")
+        os.chmod(self.path, 0o600)
+        receipts = self.tmp / "receipts.jsonl"
+        with mock.patch.dict(os.environ, {"HELIX_APPROVALS_FILE": str(self.path),
+                                          "HELIX_RECEIPTS_PATH": str(receipts)}):
+            agent.approval_tokens()
+        self.assertNotIn(str(self.path), receipts.read_text())
+        record = json.loads(receipts.read_text().splitlines()[-1])
+        self.assertEqual(record["receipt"], "approval-inbox")
+        self.assertEqual(len(record["path_hash"]), 16)
 
 
 if __name__ == "__main__":

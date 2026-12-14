@@ -69,7 +69,8 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_PROVIDER_REGISTRY` | unset | Provider registry document path; wins over `HELIX_CONFIG` when both are set. |
 | `HELIX_CONFIG` | `<state dir>/registry.json` | Provider registry document (alias path): role, providers, model, limits, memory scope/retention. Re-read when the file changes. |
 | `HELIX_SERVED_ROLES` | unset | Extra roles this runtime serves (comma separated) on top of `helix-agent`; a document naming any other role is refused at load. |
-| `HELIX_APPROVALS_FILE` | `<state dir>/approvals.json` | Owner-issued tool approvals `{tool_name: token}` for the model tool-call loop. Write it mode 0600; tokens come from `agent.approve_action`. |
+| `HELIX_APPROVALS_FILE` | `<state dir>/approvals.json` | Owner-issued tool approvals `{tool_name: token}` for the model tool-call loop. Tokens come from `agent.approve_action`; the inbox must not be writable by this process (see below). |
+| `HELIX_APPROVALS_ALLOW_SAME_UID` | unset | `1` accepts a same-uid writable approvals inbox. Documented weaker mode: the agent could then mint its own token. |
 
 Model/provider and memory settings are **not** code constants any more:
 they come from the provider registry document read via `HELIX_CONFIG`
@@ -117,6 +118,15 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
   bodies) to `HELIX_RECEIPTS_PATH`.
 - Tokens are single use; consumed digests persist in `HELIX_APPROVAL_STORE`
   so a restart cannot replay an old approval.
+- The approvals inbox (`HELIX_APPROVALS_FILE`) is refused, not read, when
+  this process could write it: group/world-writable files and any file
+  owned by this uid are untrusted (`agent.approvals_inbox_status` returns
+  the reason), because an operator-written file the agent can also write is
+  an approval bypass. A refusal logs `ALERT`, writes an `approval-inbox`
+  receipt with a path hash (never the path) and yields no tokens, so the
+  consequential tool then refuses normally. `HELIX_APPROVALS_ALLOW_SAME_UID=1`
+  accepts the exposure explicitly for single-uid deployments and logs a
+  warning that the gate is weaker.
 - If no identity secret is configured, approvals cannot be issued and every
   consequential action is refused (`not-configured`), fail-closed.
 

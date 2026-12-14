@@ -562,16 +562,61 @@ async def call_llm(messages: list[dict]) -> str:
 
 
 # ── Model tool-call loop ────────────────────────────────────────────────────
+def approvals_path() -> Path:
+    return Path(os.environ.get("HELIX_APPROVALS_FILE")
+                or runtime.state_dir() / "approvals.json")
+
+
+def approvals_inbox_status(path: str | Path | None = None) -> tuple[bool, str]:
+    """Whether the approvals inbox may be trusted, and why.
+
+    An approvals file this process can write is an approval bypass: the
+    agent could mint its own token. So the inbox is trusted only when it
+    lives outside this process's write reach (another uid, no group/other
+    write). Same-uid inboxes are refused because the owner can always chmod
+    one; ``HELIX_APPROVALS_ALLOW_SAME_UID=1`` accepts that exposure
+    explicitly and is documented as weaker.
+    """
+    target = Path(path) if path else approvals_path()
+    try:
+        stat = target.stat()
+    except FileNotFoundError:
+        return True, "absent"
+    except OSError:
+        return False, "unreadable"
+    mode = stat.st_mode & 0o777
+    if mode & 0o022:
+        return False, "writable-by-group-or-other"
+    if stat.st_uid == os.geteuid():
+        if os.environ.get("HELIX_APPROVALS_ALLOW_SAME_UID", "").lower() in {"1", "true", "yes"}:
+            log.warning("Approvals inbox is same-uid writable and accepted by "
+                        "HELIX_APPROVALS_ALLOW_SAME_UID: approval gate is weaker")
+            return True, "same-uid-allowed-by-config"
+        return False, "writable-by-agent-uid"
+    return True, "ok"
+
+
 def approval_tokens() -> dict:
     """Owner-issued tool approvals: ``{tool_name: token}`` on disk.
 
     Tokens are minted by ``approve_action`` outside the model loop; this
-    reads the inbox (default ``<state dir>/approvals.json``) so a
-    consequential tool can only run with an approval the owner issued for
-    exactly its action and arguments.
+    reads the inbox so a consequential tool can only run with an approval
+    the owner issued for exactly its action and arguments. An inbox this
+    process could rewrite is refused, with a receipt, instead of honoured.
     """
-    path = Path(os.environ.get("HELIX_APPROVALS_FILE")
-                or runtime.state_dir() / "approvals.json")
+    path = approvals_path()
+    trusted, reason = approvals_inbox_status(path)
+    if not trusted:
+        log.error("ALERT: approvals inbox refused reason=%s", reason)
+        digest = hashlib.sha256(str(path).encode()).hexdigest()[:16]
+        runtime.append_receipt({
+            "v": 1,
+            "receipt": "approval-inbox",
+            "decision": "refused",
+            "reason": reason,
+            "path_hash": digest,
+        })
+        return {}
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
