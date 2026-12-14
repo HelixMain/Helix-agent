@@ -60,7 +60,12 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_HISTORY_PATH` | `<state dir>/history.jsonl` | Append-only local conversation journal (owner-only). |
 | `HELIX_HISTORY_MAX_BYTES` | `2000000` | Journal size that triggers compaction. |
 | `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION` | `200` | Turns kept per conversation on compaction. |
-| `HELIX_SID_ID` | card identity `sid_id`/`sid`/`id`, else empty | Optional SID character/config id mixed into the identity hash. |
+| `HELIX_SID_ID` | card identity `sid_id`/`sid`/`id`, else empty | Optional SID certificate id (`sid_…`) mixed into the identity hash. OMO omits it when the card declares none; an omitted or empty value reads as `""`. |
+| `HELIX_TOOLS_CONFIG` | `<state dir>/tools.json` | Tool/skill/MCP declarations (see Tool permissions). Missing file = nothing declared = nothing may run. |
+| `HELIX_TOOL_ALLOWLIST` | unset | Comma-separated per-agent allow-list; overrides the config `allow` list. Unset with no config list = every tool refused (`missing-allowlist`). |
+| `HELIX_LIFECYCLE` | `1` | Lifecycle event log on/off (`0`/`false`/`no` disables). |
+| `HELIX_LIFECYCLE_PATH` | `<state dir>/lifecycle.jsonl` | Append-only lifecycle event log (owner-only) a supervisor reads as a file. |
+| `HELIX_LIFECYCLE_MAX_EVENTS` | `2000` | Events kept; older ones are dropped on compaction. |
 
 Non-env constants provisioning cannot change yet (model port is a
 later tranche): OmniRouter base URL, key file path, and model id are
@@ -158,9 +163,101 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   receipts carry the same `identity_hash` for the same config. The
   read-only ops surface is `python agent.py --identity`, which prints the
   descriptor as JSON (no transport, no keys required beyond what is set).
-- Contract need for OMO/SID (not edited here): confirm the emitted env
-  name for the SID id (`HELIX_SID_ID` is what helix-agent reads) and that
-  the CARD `acting_hash` the compiler emits is the value to mix in.
+- OMO/SID contract confirmed (Helixmain, OMO `ee3e8ac`,
+  `agent-os/contracts/session-context.md`): `HELIX_SID_ID` is the
+  canonical and only name, emitted verbatim (`sid_…`) and *omitted*
+  rather than written empty when the card declares no SID; `HELIX_CARD_ID`
+  is the bare card id; `acting_hash` (not `hash`, which covers
+  provenance/changelog/appendix) is the value mixed into the identity
+  fingerprint and is read from the verified card, with no env copy.
+  helix-agent matches this: an absent `HELIX_SID_ID` reads as `""`
+  (test `test_omitted_sid_id_is_empty_not_a_placeholder`), and
+  `card_acting_hash()` prefers the card's `acting_hash`.
+
+## Agent-to-agent messaging
+
+- Wire: an ordinary kind-4 DM (NIP-44, sole `p` tag = recipient), so the
+  peer needs no extra subscription. The decrypted payload is
+  `{v: 1, type: "helix.agent_message", conversation: "a2a-<16 hex>", text}`.
+- `conversation` is `agent_messaging.conversation_id(pubkey_a, pubkey_b)`:
+  SHA-256 over the two pubkeys sorted, so both ends name the same thread
+  without negotiating one.
+- Receipt path verifies the sender, not just the payload: event id
+  recomputes, the signature verifies against the event's own pubkey, the
+  recipient tag must include us, and the envelope's conversation must be
+  the pair's own (a third agent cannot name someone else's thread).
+  Refusal reasons are fixed words: `not-dm`, `wrong-recipient`,
+  `bad-signature`, `not-allowed`, `undecryptable`, `not-agent-message`,
+  `conversation-mismatch`.
+- Inbound agent messages ride the existing DM handler, so the same dedup
+  store, bounded dispatch and task receipts apply; there is no second
+  queue. `agent_messaging.receive_agent_message` is the standalone
+  verifier for a door that receives raw events.
+- The thread lives in the durable journal (`HELIX_HISTORY_PATH`) under the
+  `a2a-…` conversation id, so a restarted process replays it in order
+  with `agent_messaging.conversation_context`. Agent threads are kept out
+  of the person-facing conversation history.
+
+## Tool permissions, skills and MCP
+
+- One registry (`toolbelt.load_registry`) reads
+  `HELIX_TOOLS_CONFIG`, so a skill or an MCP server is registered by
+  editing JSON, never code:
+
+  ```json
+  {"v": 1,
+   "allow": ["echo", "files.read_text"],
+   "tools": {"echo": {"kind": "builtin", "description": "Echo text back"}},
+   "skills": [{"name": "greeting", "tools": ["echo"]}],
+   "mcp_servers": [{"name": "files", "transport": "stdio",
+                    "command": ["python3", "/path/server.py"],
+                    "tools": [{"name": "read_text"}]}]}
+  ```
+
+- Deny by default. Refusal reasons: `not-registered` (undeclared),
+  `missing-allowlist` (no list configured anywhere), `not-allowed`
+  (declared but outside the list), `no-handler` (declared builtin with no
+  handler), `no-transport` (MCP server with no command),
+  `approval-<reason>` (consequential tool without a valid token),
+  `error:<Type>` (the tool raised).
+- Every decision writes a `tool` receipt to `HELIX_RECEIPTS_PATH`:
+  `{v, receipt: "tool", tool, source, decision: refused|executed|error,
+  reason, params_digest}` — tool name and reason, a digest of the
+  arguments, never argument values or output. Refusals also log
+  `TOOL REFUSED tool=… reason=…` at ERROR.
+- A skill whose listed tools are not declared is recorded with
+  `invalid: "unknown-tool:<names>"` and grants nothing.
+- MCP tools are named `<server>.<tool>` and run over a real stdio session
+  (JSON-RPC 2.0, `initialize` / `notifications/initialized` /
+  `tools/call`, MCP revision `2024-11-05`) started from the declared
+  command. `initialize` / `tools/list` / `tools/call` only: sampling,
+  resources, prompts and non-stdio transports are not implemented, and a
+  declared non-stdio transport is reported in `registry.problems` for a
+  future tranche.
+- Consequential tools are those in `CONSEQUENTIAL_ACTIONS` or declared
+  `"consequential": true`; they need an approval token from
+  `agent.approve_action`, exactly like outbound actions.
+
+## Lifecycle events
+
+- `lifecycle.emit(event, agent=…)` appends
+  `{v, seq, ts, event, agent, pid, reason}` to
+  `HELIX_LIFECYCLE_PATH`. Events: `created` (first run only),
+  `started`, `stopped`, `suspended`, `resumed`; records hold identity,
+  counters and a short reason only, never content.
+- DM door: `created` then `started` at boot; `suspended` when a relay
+  session fails before reaching `HELIX_MAX_RECONNECTS`; `resumed` when a
+  session subscribes again; `stopped` on clean exit, `SIGTERM` or
+  `SIGINT` (reason `signal:<NAME>`). ACP door: `started`/`stopped` with
+  reason `acp-door`/`acp-exit`.
+- `suspended`/`resumed`/`stopped` are idempotent: repeating the same
+  transition does not duplicate a record, so a retry loop cannot flood
+  the log.
+- Supervisor side needs no connection to the agent:
+  `lifecycle.status()` returns `{status, event, seq, ts, agent}` with
+  `status` in `created|running|suspended|stopped|unknown`, and
+  `lifecycle.read_events(since_seq=…)` reads it incrementally. The file
+  is bounded by `HELIX_LIFECYCLE_MAX_EVENTS` (newest kept), mode 0600.
 
 ## Dedup store
 
@@ -221,3 +318,5 @@ Not read by helix-agent (mismatches to route):
 - Model/provider env: no `HELIX_MODEL_*`/`OMNIROUTER_*` env vars are
   read (OmniRouter base/key/model are code constants) — model port
   is the next tranche, per the tranche-1 audit.
+- SID/acting-hash questions are closed by OMO `ee3e8ac` (see Identity
+  continuity); nothing is outstanding for provisioning there.

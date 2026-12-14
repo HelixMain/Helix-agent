@@ -459,7 +459,11 @@ class IdentityContinuityTests(unittest.TestCase):
             if key.startswith("HELIX_") or key.startswith("NIPAE_"):
                 merged.pop(key)
         merged.update(self.env)
-        merged.update(env or {})
+        for key, value in (env or {}).items():
+            if value is None:  # None means "variable absent" for this run
+                merged.pop(key, None)
+            else:
+                merged[key] = value
         result = subprocess.run(
             [sys.executable, "-c", code], cwd=str(REPO_ROOT), env=merged,
             capture_output=True, text=True, timeout=60)
@@ -494,6 +498,20 @@ class IdentityContinuityTests(unittest.TestCase):
         self.assertEqual(dm["identity_hash"], acp["identity_hash"])
         self.assertEqual(dm["transport"], "nostr-dm")
         self.assertEqual(acp["transport"], "acp")
+
+    def test_omitted_sid_id_is_empty_not_a_placeholder(self):
+        # OMO contract (ee3e8ac): HELIX_SID_ID is omitted when the card has
+        # no SID certificate, never written empty. An omitted variable must
+        # read as "" (no card fallback, no "None"/whitespace), and the hash
+        # stays stable and distinct from the SID-bearing config.
+        absent = self._identity({"HELIX_SID_ID": None, "HELIX_CARD": "",
+                                 "HELIX_CARD_ID": ""})
+        self.assertEqual(absent["sid_id"], "")
+        explicit_empty = self._identity({"HELIX_CARD": "", "HELIX_CARD_ID": "",
+                                         "HELIX_SID_ID": ""})
+        self.assertEqual(explicit_empty["sid_id"], "")
+        self.assertEqual(absent["identity_hash"], explicit_empty["identity_hash"])
+        self.assertNotEqual(absent["identity_hash"], self._identity()["identity_hash"])
 
     def test_identity_flag_is_the_shared_ops_surface(self):
         merged = dict(os.environ)
