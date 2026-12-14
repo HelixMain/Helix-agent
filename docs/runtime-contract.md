@@ -66,7 +66,9 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_LIFECYCLE` | `1` | Lifecycle event log on/off (`0`/`false`/`no` disables). |
 | `HELIX_LIFECYCLE_PATH` | `<state dir>/lifecycle.jsonl` | Append-only lifecycle event log (owner-only) a supervisor reads as a file. |
 | `HELIX_LIFECYCLE_MAX_EVENTS` | `2000` | Events kept; older ones are dropped on compaction. |
-| `HELIX_CONFIG` | `<state dir>/registry.json` | Provider registry document: role, providers, model, limits, memory scope/retention. Re-read when the file changes. |
+| `HELIX_PROVIDER_REGISTRY` | unset | Provider registry document path; wins over `HELIX_CONFIG` when both are set. |
+| `HELIX_CONFIG` | `<state dir>/registry.json` | Provider registry document (alias path): role, providers, model, limits, memory scope/retention. Re-read when the file changes. |
+| `HELIX_SERVED_ROLES` | unset | Extra roles this runtime serves (comma separated) on top of `helix-agent`; a document naming any other role is refused at load. |
 | `HELIX_APPROVALS_FILE` | `<state dir>/approvals.json` | Owner-issued tool approvals `{tool_name: token}` for the model tool-call loop. Write it mode 0600; tokens come from `agent.approve_action`. |
 
 Model/provider and memory settings are **not** code constants any more:
@@ -185,9 +187,11 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
 
 ## Model selection and the provider registry
 
-- One document, `HELIX_CONFIG`, names the role, the provider entry used,
+- One layered document (`HELIX_PROVIDER_REGISTRY`, else `HELIX_CONFIG`,
+  else `<state dir>/registry.json`) is merged shipped defaults < account <
+  tenant < per-aspect-role scope, then names the role, the provider entry,
   the model id, the request limits and a credential *reference* (env name
-  or file path). Field shapes and the named-refusal table live in
+  or file path). Field shapes, aliases and the named-refusal table live in
   `docs/registry-config.md`.
 - `agent.call_llm` reads it per call: provider id + model id go into the
   request, `limits.max_output_tokens`/`timeout_sec` bound the payload and

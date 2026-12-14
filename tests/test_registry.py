@@ -551,3 +551,152 @@ def _kind4(text, sender_n=2):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@requires_registry
+class RegistryContractTests(unittest.TestCase):
+    """OMO provider-registry contract: layers, aliases, spellings, refusals."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="helix-reg-contract-"))
+        self._env = mock.patch.dict(os.environ, {
+            "HELIX_STATE_DIR": str(self.tmp / "state"),
+            "HELIX_LOG_PATH": str(self.tmp / "agent.log"),
+            KEY_ENV: "key-from-env",
+            "HELIX_PROVIDER_REGISTRY": "",
+            "HELIX_CONFIG": "",
+        }, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def load(self, doc, name="registry.json"):
+        path = write_doc(self.tmp, doc, name=name)
+        with mock.patch.dict(os.environ, {"HELIX_CONFIG": str(path)}):
+            return registry.load(path, use_cache=False)
+
+    def test_env_precedence_provider_registry_beats_config(self):
+        first = write_doc(self.tmp, registry_doc(model="from-config"), name="a.json")
+        second = write_doc(self.tmp, registry_doc(model="from-registry"), name="b.json")
+        with mock.patch.dict(os.environ, {"HELIX_CONFIG": str(first),
+                                          "HELIX_PROVIDER_REGISTRY": str(second)}):
+            self.assertEqual(registry.model_config()["model"], "from-registry")
+            self.assertEqual(registry.config_path(), second)
+        with mock.patch.dict(os.environ, {"HELIX_CONFIG": str(first),
+                                          "HELIX_PROVIDER_REGISTRY": ""}):
+            self.assertEqual(registry.model_config()["model"], "from-config")
+
+    def test_layers_merge_defaults_account_tenant_role(self):
+        doc = {
+            "v": 1,
+            "shipped_defaults": {
+                "providers": {"local": {"kind": "openai-compatible",
+                                        "base_url": "http://127.0.0.1:9/v1"}},
+                "model": {"provider": "local", "model": "shipped-default",
+                          "credential_ref": "env:%s" % KEY_ENV,
+                          "limits": {"max_output_tokens": 32, "timeout_sec": 5},
+                          "tiers": ["free", "standard"]},
+            },
+            "account": {"model": {"limits": {"max_output_tokens": 64}}},
+            "tenant": {"model": {"base_url": "http://127.0.0.1:9/tenant"}},
+            "agent": {"role": "helix-agent"},
+            "roles": {"helix-agent": {"model": {"model": "role-model"}}},
+        }
+        config = self.load(doc).model_config()
+        self.assertEqual(config["model"], "role-model")
+        self.assertEqual(config["limits"]["max_output_tokens"], 64)
+        self.assertTrue(config["url"].startswith("http://127.0.0.1:9/tenant"))
+        self.assertEqual(config["tiers"], ["free", "standard"])
+
+    def test_unserved_role_is_refused_at_load(self):
+        doc = registry_doc()
+        doc["roles"] = {"helix-agent": {}, "hermes-runtime": {}}
+        with self.assertRaises(registry.RoleNotServed) as ctx:
+            self.load(doc)
+        self.assertEqual(ctx.exception.code, "role-not-served")
+        self.assertIn("hermes-runtime", str(ctx.exception))
+
+    def test_adapter_alias_and_conflict(self):
+        by_kind = registry_doc()          # provider uses "kind"
+        self.assertEqual(self.load(by_kind).model_config()["provider_kind"],
+                         "openai-compatible")
+
+        by_adapter = registry_doc()
+        by_adapter["providers"]["local"] = {"adapter": "openai-compatible",
+                                            "base_url": "http://127.0.0.1:9/v1"}
+        self.assertEqual(self.load(by_adapter).model_config()["provider_kind"],
+                         "openai-compatible")
+
+        conflict = registry_doc()
+        conflict["providers"]["local"] = {"adapter": "openai-compatible",
+                                          "kind": "another-adapter",
+                                          "base_url": "http://127.0.0.1:9/v1"}
+        with self.assertRaises(registry.AdapterConflict):
+            self.load(conflict).model_config()
+
+        slot_conflict = registry_doc()
+        slot_conflict["model"]["adapter"] = "mystery-mesh"
+        with self.assertRaises(registry.AdapterConflict):
+            self.load(slot_conflict).model_config()
+
+    def test_fallbacks_strings_and_objects_are_normalised(self):
+        doc = registry_doc()
+        doc["model"]["fallbacks"] = ["backup-model", {"model": "third", "tier": "free"}]
+        config = self.load(doc).model_config()
+        self.assertEqual(config["fallbacks"],
+                         [{"model": "backup-model"}, {"model": "third", "tier": "free"}])
+
+    def test_tier_singular_is_accepted(self):
+        doc = registry_doc()
+        doc["model"]["tier"] = "free"
+        self.assertEqual(self.load(doc).model_config()["tiers"], ["free"])
+
+    def test_relays_and_bridge_are_opaque(self):
+        doc = registry_doc()
+        opaque = {"nesting": [1, 2, {"deep": True}]}
+        doc["providers"]["local"]["relays"] = opaque
+        doc["providers"]["local"]["bridge"] = "bunker://opaque?value"
+        config = self.load(doc).model_config()
+        self.assertEqual(config["provider_id"], "local")
+
+    def test_credential_reference_spellings(self):
+        cases = [
+            ("env:%s" % KEY_ENV, {"kind": "env", "name": KEY_ENV}),
+            ("secret://%s" % KEY_ENV, {"kind": "env", "name": KEY_ENV}),
+            ("file:/tmp/key", {"kind": "file", "path": "/tmp/key"}),
+            ("derived:hub-key", {"kind": "derived", "name": "hub-key"}),
+            ({"name": KEY_ENV}, {"kind": "env", "name": KEY_ENV}),
+            ({"kind": "file", "path": "/tmp/key"}, {"kind": "file", "path": "/tmp/key"}),
+        ]
+        for raw, expected in cases:
+            doc = registry_doc(credential=raw)
+            self.assertEqual(self.load(doc).model_config()["credential_ref"], expected)
+        derived = self.load(registry_doc(credential="derived:hub-key")).model_config()
+        with self.assertRaises(registry.CredentialUnresolved) as ctx:
+            registry.resolve_credential(derived["credential_ref"])
+        self.assertEqual(ctx.exception.code, "credential-unresolved")
+
+    def test_inline_secret_value_is_refused(self):
+        doc = registry_doc()
+        doc["providers"]["local"]["api_key"] = "sk-live-abcdef123456"
+        with self.assertRaises(registry.InlineSecretRefused) as ctx:
+            self.load(doc)
+        self.assertEqual(ctx.exception.code, "inline-secret-refused")
+        self.assertNotIn("sk-live", str(ctx.exception))
+
+        ok = registry_doc()
+        ok["providers"]["local"]["api_key"] = "env:%s" % KEY_ENV
+        self.assertEqual(self.load(ok).model_config()["provider_id"], "local")
+
+    def test_health_and_memory_blocks_are_optional(self):
+        base = self.load(registry_doc())
+        self.assertEqual(base.model_config()["health"], {})
+        self.assertEqual(base.memory_settings("card-1", "card/card-1")["source"],
+                         "default")
+        doc = registry_doc(memory={"scope": "private", "namespace": "card/card-1",
+                                   "retention_turns": 4})
+        doc["health"] = {"probe": "interval", "interval_sec": 30}
+        loaded = self.load(doc)
+        self.assertEqual(loaded.model_config()["health"]["interval_sec"], 30)
+        settings = loaded.memory_settings("card-1", "card/card-1")
+        self.assertEqual((settings["namespace"], settings["retention_turns"]),
+                         ("card/card-1", 4))
