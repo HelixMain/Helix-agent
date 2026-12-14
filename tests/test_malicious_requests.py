@@ -434,6 +434,77 @@ class MemoryNamespaceEscapeTests(unittest.TestCase):
 
 
 @requires_runtime
+class RefusedNamespaceStillServesTests(unittest.IsolatedAsyncioTestCase):
+    """A refused memory address must not take a door down with it."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="helix-malicious-ns-door-"))
+        self.receipts = self.tmp / "receipts.jsonl"
+        self._env = mock.patch.dict(os.environ, {
+            "HELIX_STATE_DIR": str(self.tmp / "state"),
+            "HELIX_LOG_PATH": str(self.tmp / "agent.log"),
+            "HELIX_RECEIPTS_PATH": str(self.receipts),
+            "HELIX_HISTORY": "0",
+            # An empty but valid tool config, so the ACP turn is a plain
+            # text turn and never reaches for a provider.
+            "HELIX_TOOLS_CONFIG": str(self.tmp / "tools.json"),
+        }, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        (self.tmp / "tools.json").write_text(json.dumps({"v": 1, "allow": []}))
+        self._orig = (agent._MEMORY_NAMESPACE_ENV, agent.MEMORY_ENABLED,
+                      agent._memory_client_override)
+        self.addCleanup(self._restore)
+        agent._MEMORY_NAMESPACE_ENV = "card/../../public/other"
+        agent.MEMORY_ENABLED = True
+        self.memory = RecordingMemory()
+        agent._memory_client_override = self.memory
+
+    def _restore(self):
+        (agent._MEMORY_NAMESPACE_ENV, agent.MEMORY_ENABLED,
+         agent._memory_client_override) = self._orig
+
+    def test_call_signalling_records_its_task_without_a_slug(self):
+        # The phone/video surface does not call the model; a refused memory
+        # address must not stop the receipt from being written.
+        receipt = agent.record_call_signal_task(pub(2), {"id": "evt-1"})
+        self.assertEqual(receipt["receipt"], "task")
+        self.assertEqual(receipt["status"], "completed")
+        # The label says the address was refused, not that the conversation
+        # was stored somewhere else; the fingerprint still identifies it.
+        self.assertEqual(receipt["conversation"], "refused")
+        self.assertTrue(receipt["identity_hash"])
+        self.assertEqual(self.memory.gets, [])
+        self.assertEqual(self.memory.sets, [])
+
+    async def test_acp_turn_answers_and_refuses_memory_instead_of_failing(self):
+        async def fake_llm(messages, **kwargs):
+            return "answered without memory"
+
+        class Capture(acp_adapter.AcpServer):
+            def __init__(self):
+                super().__init__(llm_caller=fake_llm)
+                self.payloads = []
+
+            async def _send(self, payload):
+                self.payloads.append(payload)
+
+        server = Capture()
+        session = acp_adapter.AcpSession("sess_ns", "/tmp")
+        await server._run_prompt(session, 7, "hello")
+        self.assertEqual(self.memory.gets, [])
+        self.assertEqual(self.memory.sets, [])
+        self.assertTrue(any(p.get("result", {}).get("stopReason") == "end_turn"
+                            for p in server.payloads))
+        reasons = [r.get("reason") for r in receipts_at(self.receipts)
+                   if r.get("receipt") == "memory"]
+        # The turn persists its user turn and its reply, so both writes are
+        # refused; neither is rerouted to a nearby address.
+        self.assertTrue(reasons)
+        self.assertEqual(set(reasons), {"memory-namespace-refused"})
+
+
+@requires_runtime
 class AllowListTests(unittest.TestCase):
     """The first gate: a tool outside the allow-list never runs."""
 

@@ -1060,7 +1060,7 @@ def record_call_signal_task(sender_pubkey: str, event: dict) -> dict:
     budget = runtime.TaskBudget(
         runtime.short_id(event.get("id") or ""),
         "call-signal",
-        conversation=conversation_slug(sender_pubkey),
+        conversation=_conversation_label(sender_pubkey),
         max_seconds=runtime.task_max_seconds(),
         max_steps=runtime.task_max_steps(),
         identity_hash=identity_hash(),

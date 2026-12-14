@@ -360,7 +360,7 @@ class AcpServer:
                 budget = runtime.TaskBudget(
                     runtime.short_id(session.id),
                     "acp",
-                    conversation=agent.conversation_slug(sender),
+                    conversation=agent._conversation_label(sender),
                     steps_used=session.steps_used,
                     identity_hash=agent.identity_hash(),
                 )
