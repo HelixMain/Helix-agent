@@ -802,3 +802,79 @@ this runtime does not invent.
   until an operator attaches a log shipper. No pager, webhook, chat or
   DM transport exists here, and a configured non-log sink is refused
   rather than faked. Text from a DM or ACP body never reaches the sink.
+
+## Skills and automations (§10)
+
+Skills and automation records live in the same `HELIX_TOOLS_CONFIG`
+document the gatekeeper reads (`skill_manager.py`, `automation.py`), so
+adding either needs no code change. A reload (`ToolRegistry.reload`) sees
+the new skill or record without a restart.
+
+### Skill install/manage
+
+- `python agent.py --skills list [--all]`
+- `python agent.py --skills install <manifest.json|JSON>`
+- `python agent.py --skills remove|disable|enable <name>`
+
+A manifest is `{"name","description","tools"}`. Name must match
+`^[a-z0-9][a-z0-9._-]{0,63}$`; every tool must already be declared in the
+same config. Deny-by-default: a missing or unparseable config is
+`skill-config-invalid`, an unknown tool is `skill-unknown-tool`, a repeat
+is `skill-duplicate`, a bad body is `skill-malformed-manifest`, an
+unknown name is `skill-unknown`, and the bounded list is `skill-limit`
+(64 by default, `max_skills` in config). A skill is a declarative bundle:
+it never widens the allow-list, and execution still passes the gatekeeper.
+A disabled skill stays in config for audit but is hidden from
+`list_skills` unless `include_disabled` is requested.
+
+### Automations
+
+- `python agent.py --automations list`
+- `python agent.py --automations create <record.json|JSON> [--owner ID]`
+- `python agent.py --automations delete <name> [--owner ID]`
+- `python agent.py --automations run <name>` (manual, for a test run)
+- `python agent.py --automations tick` (one scheduler pass)
+
+A record is `{"name","trigger","action"}`. Triggers this runtime honours
+are `{"kind":"interval","every_seconds":N}`, `{"kind":"schedule",
+"at":"HH:MM"}` (local time, once per day) and `{"kind":"event",
+"event":"dm"|"acp_prompt"}`. Anything else (for example cron syntax that
+has no implementation here) is refused as
+`automation-trigger-unsupported`; there is no fake "scheduled" flag.
+`action` is `{"tool","args"}` and must name a declared, allow-listed,
+**non-consequential** tool, so a consequential call is
+`automation-consequential-refused` and a revoked allow-list stops the
+next run (`not-allowed` in its receipt). Secret-like arguments
+(`password`, `token`, `secret`, `nsec`, ...) must be references beginning
+`vault:`, `ref:` or `env:`, else `automation-secret-inline`.
+
+Create and delete are owner-only: `automation_owner` in config (or
+`HELIX_AUTOMATION_OWNER`) must equal the caller's owner id, else
+`automation-owner-required` / `automation-owner-mismatch`. Each writes a
+receipt with the owner **hash**, trigger kind and tool name. Records are
+bounded (`max_automations`, default 32, max 256) and writes are atomic
+0600. Every run writes one `automation-run` receipt (name, trigger,
+event, tool, decision, reason, fault, timestamp); arguments and tool
+output never enter a receipt.
+
+### Honest limits
+
+- **In-process scheduler.** `Scheduler.tick()` is a loop someone must
+  call; there is no daemon, no thread and no distributed scheduler. The
+  agent process does not yet run a tick loop itself, so today a long-lived
+  process needs an operator/supervisor to call `--automations tick` (or
+  the module) on an interval. Wiring a tick task into the relay loop is a
+  separate change.
+- **No catch-up.** `last_run` is persisted in the config, so a restart
+  does not replay an old interval or daily slot; a run missed while the
+  process was down is simply missed (no backfill).
+- **Event triggers only from doors we own.** `dm` fires from the
+  authenticated DM path after the rate gate; `acp_prompt` fires from an
+  accepted ACP prompt. Kinds this repo does not receive never fire, and a
+  malformed automation config makes event firing a no-op, not a crash.
+- **One process, one writer.** Atomic writes protect the file, but two
+  processes sharing one config are not coordinated; last writer wins.
+- **Skills do not gate tools.** They are documented capability bundles;
+  the allow-list, schema, sandbox and approval gates remain the authority.
+  A disabled skill's tools stay callable if the allow-list still names
+  them.

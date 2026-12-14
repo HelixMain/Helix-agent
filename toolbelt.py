@@ -303,7 +303,8 @@ class ToolRegistry:
                 missing = [t for t in declared_tools if t not in self.tools]
                 skill = {"name": name,
                          "description": str(entry.get("description", "") or ""),
-                         "tools": declared_tools}
+                         "tools": declared_tools,
+                         "disabled": bool(entry.get("disabled", False))}
                 if missing:
                     # Deny by default: an unknown capability is not granted.
                     skill["invalid"] = "unknown-tool:" + ",".join(missing)
@@ -321,8 +322,9 @@ class ToolRegistry:
         return [tool.describe() for tool in sorted(self.tools.values(),
                                                    key=lambda t: t.name)]
 
-    def list_skills(self) -> list[dict]:
-        return [dict(skill) for skill in self.skills]
+    def list_skills(self, *, include_disabled: bool = False) -> list[dict]:
+        return [dict(skill) for skill in self.skills
+                if include_disabled or not skill.get("disabled")]
 
     def list_mcp_servers(self) -> list[dict]:
         return [dict(server) for server in self.mcp_servers]

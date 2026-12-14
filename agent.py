@@ -1334,6 +1334,15 @@ async def handle_event(ws, event: dict):
     # Never log DM bodies: sender prefix and length only.
     log.info("Decrypted DM from %s... (%d chars)", (real_sender or "?")[:12], len(plaintext))
 
+    # Event-triggered automations (section 10): this door is one we own, so
+    # a matching declared job runs through the gatekeeper here, after the
+    # rate gate and before any model call, with its own run receipt.
+    try:
+        import automation
+        automation.fire_event("dm", real_sender or "")
+    except Exception as exc:  # a bad automation never breaks the DM path
+        log.error("automation event trigger failed: %s", type(exc).__name__)
+
     # Structured call signalling inside an authenticated DM is handled
     # separately; ordinary chat (including mentioning a voice call)
     # falls through to the LLM path below.
@@ -1623,11 +1632,108 @@ def run_tool_history_cli(argv: list[str]) -> int:
     return 0 if report["records"] else 2
 
 
+def _cli_value(argv: list[str], flag: str, default: str = "") -> str:
+    if flag in argv:
+        index = argv.index(flag)
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return default
+
+
+def run_skills_cli(argv: list[str]) -> int:
+    """``--skills list|install|remove|disable|enable`` (section 10)."""
+    import skill_manager
+    index = argv.index("--skills")
+    action = argv[index + 1] if index + 1 < len(argv) else ""
+    try:
+        if action == "list":
+            out = {"skills": skill_manager.list_skills(
+                include_disabled="--all" in argv)}
+        elif action == "install":
+            raw = argv[index + 2] if index + 2 < len(argv) else ""
+            if not raw:
+                print("--skills install needs a manifest path or JSON",
+                      file=sys.stderr)
+                return 64
+            path = Path(raw)
+            manifest = json.loads(path.read_text()) if path.is_file() else json.loads(raw)
+            out = {"installed": skill_manager.install(manifest)}
+        elif action in ("remove", "disable", "enable"):
+            name = argv[index + 2] if index + 2 < len(argv) else ""
+            if not name:
+                print("--skills %s needs a name" % action, file=sys.stderr)
+                return 64
+            if action == "remove":
+                out = {"removed": skill_manager.remove(name)}
+            else:
+                out = skill_manager.set_enabled(name, action == "enable")
+        else:
+            print("--skills needs list|install|remove|disable|enable",
+                  file=sys.stderr)
+            return 64
+    except skill_manager.SkillError as exc:
+        print(json.dumps({"refused": exc.code, "detail": exc.detail},
+                         sort_keys=True))
+        return 1
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+def run_automations_cli(argv: list[str]) -> int:
+    """``--automations list|create|delete|run|tick`` (section 10)."""
+    import automation
+    index = argv.index("--automations")
+    action = argv[index + 1] if index + 1 < len(argv) else ""
+    owner = _cli_value(argv, "--owner",
+                       os.environ.get("HELIX_AUTOMATION_OWNER", ""))
+    try:
+        if action == "list":
+            out = {"automations": automation.list_automations()}
+        elif action == "create":
+            raw = argv[index + 2] if index + 2 < len(argv) else ""
+            if not raw:
+                print("--automations create needs a record path or JSON",
+                      file=sys.stderr)
+                return 64
+            path = Path(raw)
+            record = json.loads(path.read_text()) if path.is_file() else json.loads(raw)
+            out = {"created": automation.create(record, owner)}
+        elif action == "delete":
+            name = argv[index + 2] if index + 2 < len(argv) else ""
+            if not name:
+                print("--automations delete needs a name", file=sys.stderr)
+                return 64
+            out = {"deleted": automation.delete(name, owner)}
+        elif action == "run":
+            name = argv[index + 2] if index + 2 < len(argv) else ""
+            receipt = automation.Scheduler().run_now(name) if name else None
+            if receipt is None:
+                print(json.dumps({"refused": automation.CODE_UNKNOWN}))
+                return 1
+            out = {"run": receipt}
+        elif action == "tick":
+            out = {"runs": automation.Scheduler().tick()}
+        else:
+            print("--automations needs list|create|delete|run|tick",
+                  file=sys.stderr)
+            return 64
+    except automation.AutomationError as exc:
+        print(json.dumps({"refused": exc.code, "detail": exc.detail},
+                         sort_keys=True))
+        return 1
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
 if __name__ == "__main__":
     if "--health" in sys.argv[1:]:
         raise SystemExit(run_health_cli(sys.argv[1:]))
     if "--tool-history" in sys.argv[1:]:
         raise SystemExit(run_tool_history_cli(sys.argv[1:]))
+    if "--skills" in sys.argv[1:]:
+        raise SystemExit(run_skills_cli(sys.argv[1:]))
+    if "--automations" in sys.argv[1:]:
+        raise SystemExit(run_automations_cli(sys.argv[1:]))
     if "--identity" in sys.argv[1:]:
         # Ops/acceptance helper: print the identity descriptor both doors
         # use, so two runs can be compared without starting a transport.

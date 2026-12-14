@@ -280,6 +280,15 @@ class AcpServer:
                                       "%s: prompt refused before any model call" % code,
                                       {"code": code})
             return
+        # Event-triggered automations (section 10): an ACP prompt is a door
+        # this agent owns; a matching declared job runs through the
+        # gatekeeper and writes its own receipt. A bad automation is logged
+        # and never turns a valid prompt into an error.
+        try:
+            import automation
+            automation.fire_event("acp_prompt", session_id)
+        except Exception as exc:
+            log.error("automation event trigger failed: %s", type(exc).__name__)
         # Clear synchronously at dispatch: a session/cancel for this prompt
         # can only be processed after this point in the read loop, so a
         # cancel arriving while the turn waits on the session lock is kept.
