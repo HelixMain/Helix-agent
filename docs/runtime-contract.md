@@ -265,6 +265,17 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
                     "tools": [{"name": "read_text"}]}]}
   ```
 
+- Every declared tool carries a JSON-Schema-shaped `parameters` object
+  (alias `inputSchema`). Arguments are validated in the gatekeeper before
+  an approval token is spent and before any handler or MCP call, so a
+  valid tool called with a hostile argument is refused. An MCP tool may
+  omit `parameters`; its schema is then fetched once from the server's
+  `tools/list` (cached). Reasons: `invalid-arguments` (with a path-only
+  detail such as `args.text: expected string`), `no-schema` (nothing
+  declared and the server offers none), `unsupported-schema` (the schema
+  uses a keyword this validator will not guess at, e.g. `$ref` or
+  `patternProperties`). Only tools with a schema are advertised to the
+  model.
 - Deny by default. Refusal reasons: `not-registered` (undeclared),
   `missing-allowlist` (no list configured anywhere), `not-allowed`
   (declared but outside the list), `no-handler` (declared builtin with no

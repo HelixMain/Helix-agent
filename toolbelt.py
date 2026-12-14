@@ -44,11 +44,15 @@ from pathlib import Path
 
 import config_registry
 import helix_runtime as runtime
+import param_validate
 
 log = logging.getLogger("helix-agent")
 
 CONFIG_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
+# Only used for a tool that declares no schema (never for validation itself).
+DEFAULT_SCHEMA = {"type": "object", "properties": {},
+                  "additionalProperties": True}
 TOOL_RECEIPT_VERSION = 1
 
 
@@ -73,7 +77,8 @@ def _digest(value) -> str:
 
 
 def _tool_receipt(tool: str, decision: str, reason: str, *, source: str = "",
-                  args=None, path: str | Path | None = None) -> dict:
+                  args=None, path: str | Path | None = None,
+                  detail: str = "") -> dict:
     record = {
         "v": TOOL_RECEIPT_VERSION,
         "receipt": "tool",
@@ -84,32 +89,40 @@ def _tool_receipt(tool: str, decision: str, reason: str, *, source: str = "",
     }
     if args is not None:
         record["params_digest"] = _digest(args)
+    if detail:
+        record["detail"] = detail[:160]
     runtime.append_receipt(record, path=Path(path) if path else None)
     return record
 
 
 def _refuse(tool: str, reason: str, *, source: str = "", args=None,
-            path: str | Path | None = None) -> tuple[bool, str]:
-    _tool_receipt(tool, "refused", reason, source=source, args=args, path=path)
-    log.error("TOOL REFUSED tool=%s reason=%s", tool or "?", reason)
+            path: str | Path | None = None, detail: str = "") -> tuple[bool, str]:
+    _tool_receipt(tool, "refused", reason, source=source, args=args, path=path,
+                  detail=detail)
+    log.error("TOOL REFUSED tool=%s reason=%s%s", tool or "?", reason,
+              (" detail=" + detail[:80]) if detail else "")
     return False, reason
 
 
 # ── Registry ─────────────────────────────────────────────────────────────────
 class Tool:
     def __init__(self, name: str, source: str, kind: str, description: str = "",
-                 server: dict | None = None, consequential: bool = False):
+                 server: dict | None = None, consequential: bool = False,
+                 parameters: dict | None = None):
         self.name = name
         self.source = source          # "builtin", "skill:<name>", "mcp:<server>"
         self.kind = kind              # "builtin" | "mcp"
         self.description = description
         self.server = server or {}
         self.consequential = consequential or name in runtime.CONSEQUENTIAL_ACTIONS
+        # Argument schema: capability gating is not enough on its own.
+        self.parameters = parameters if isinstance(parameters, dict) else None
 
     def describe(self) -> dict:
         data = {"name": self.name, "source": self.source, "kind": self.kind,
                 "description": self.description,
-                "consequential": self.consequential}
+                "consequential": self.consequential,
+                "validates_arguments": self.parameters is not None}
         if self.kind == "mcp":
             data["mcp_server"] = self.server.get("name", "")
             data["tool"] = self.server.get("_tool", self.name.split(".", 1)[-1])
@@ -126,6 +139,7 @@ class ToolRegistry:
         self.skills: list[dict] = []
         self.mcp_servers: list[dict] = []
         self.problems: list[str] = []
+        self._schema_cache: dict[str, dict | None] = {}
         raw_allow = config.get("allow")
         self.config_allow = ([str(n) for n in raw_allow if str(n).strip()]
                              if isinstance(raw_allow, list) else None)
@@ -147,10 +161,12 @@ class ToolRegistry:
                 if kind != "builtin":
                     self.problems.append(f"unsupported-tool-kind:{name}")
                     continue
+                parameters = spec.get("parameters", spec.get("inputSchema"))
                 self.tools[name.strip()] = Tool(
                     name.strip(), "builtin", "builtin",
                     str(spec.get("description", "") or ""),
-                    consequential=bool(spec.get("consequential", False)))
+                    consequential=bool(spec.get("consequential", False)),
+                    parameters=parameters if isinstance(parameters, dict) else None)
 
         servers = config.get("mcp_servers")
         if isinstance(servers, list):
@@ -188,9 +204,13 @@ class ToolRegistry:
                         self.problems.append(f"bad-mcp-tool:{server['name']}")
                         continue
                     public = f"{server['name']}.{tool_name}"
+                    declared = (tool_spec.get("parameters", tool_spec.get("inputSchema"))
+                                if isinstance(tool_spec, dict) else None)
                     server_for_tool = dict(server, _tool=tool_name)
                     self.tools[public] = Tool(public, f"mcp:{server['name']}", "mcp",
-                                              description, server=server_for_tool)
+                                              description, server=server_for_tool,
+                                              parameters=declared
+                                              if isinstance(declared, dict) else None)
 
         skills = config.get("skills")
         if isinstance(skills, list):
@@ -235,15 +255,14 @@ class ToolRegistry:
         specs = []
         for name in allow:
             tool = self.tools.get(name)
-            if tool is None:
-                continue
+            if tool is None or tool.parameters is None:
+                continue  # an unvalidated tool is never advertised
             specs.append({
                 "type": "function",
                 "function": {
                     "name": name,
                     "description": tool.description or ("%s tool" % tool.source),
-                    "parameters": {"type": "object", "properties": {},
-                                   "additionalProperties": True},
+                    "parameters": tool.parameters,
                 },
             })
         return specs
@@ -254,6 +273,44 @@ class ToolRegistry:
         if override is not None:
             return override
         return self.config_allow
+
+    # -- argument schemas -------------------------------------------------
+    def _schema_for(self, tool: Tool, *, timeout: float = 20.0) -> dict | None:
+        """Schema from the MCP server's tools/list, cached per tool.
+
+        Raises the transport's named McpError when the server cannot be
+        reached, so the refusal names the real cause instead of "no-schema".
+        """
+        if tool.name in self._schema_cache:
+            return self._schema_cache[tool.name]
+        server = tool.server
+        transport = server.get("transport", "stdio")
+        server_timeout = server.get("timeout_sec") or timeout
+        if transport == "http" and server.get("url"):
+            client = McpHttpClient(server["url"], auth_ref=server.get("auth_ref"),
+                                   timeout=server_timeout)
+            client.initialize()
+            tools = client.list_tools()
+        elif transport == "stdio" and server.get("command"):
+            client = McpStdioClient(server["command"], env=server.get("env"),
+                                    timeout=server_timeout)
+            try:
+                client.initialize()
+                tools = client.list_tools()
+            finally:
+                client.close()
+        else:
+            self._schema_cache[tool.name] = None
+            return None
+        wanted = server.get("_tool")
+        schema = None
+        for entry in tools:
+            if isinstance(entry, dict) and entry.get("name") == wanted:
+                candidate = entry.get("inputSchema")
+                schema = candidate if isinstance(candidate, dict) else None
+                break
+        self._schema_cache[tool.name] = schema
+        return schema
 
     # -- execution -------------------------------------------------------
     def execute(self, tool_name: str, args=None, *, approval_token: str | None = None,
@@ -273,6 +330,41 @@ class ToolRegistry:
         if name not in allow:
             return _refuse(name, "not-allowed", source=tool.source,
                            args=args, path=receipts)
+
+        # A declared transport that cannot carry the call is refused first,
+        # so the reason names the missing transport, not a missing schema.
+        if tool.kind == "mcp":
+            transport = tool.server.get("transport", "stdio")
+            if transport == "http" and not tool.server.get("url"):
+                return _refuse(name, "no-transport", source=tool.source,
+                               args=args, path=receipts)
+            if transport == "stdio" and not tool.server.get("command"):
+                return _refuse(name, "no-transport", source=tool.source,
+                               args=args, path=receipts)
+
+        # Arguments are validated before an approval token can be spent or a
+        # handler/MCP call can happen: a valid tool called with a hostile
+        # argument is still refused, by name, with a receipt.
+        try:
+            schema = tool.parameters if tool.parameters is not None else (
+                self._schema_for(tool, timeout=timeout) if tool.kind == "mcp" else None)
+        except McpError as exc:
+            _tool_receipt(name, "refused", exc.code, source=tool.source,
+                          args=args, path=receipts)
+            log.error("TOOL REFUSED tool=%s reason=%s", name, exc.code)
+            return False, exc.code
+        if schema is None:
+            return _refuse(name, "no-schema", source=tool.source,
+                           args=args, path=receipts,
+                           detail="declare parameters (or tools/list must provide inputSchema)")
+        try:
+            errors = param_validate.validate(schema, args)
+        except param_validate.SchemaUnsupported as exc:
+            return _refuse(name, "unsupported-schema", source=tool.source,
+                           args=args, path=receipts, detail=str(exc.detail))
+        if errors:
+            return _refuse(name, "invalid-arguments", source=tool.source,
+                           args=args, path=receipts, detail="; ".join(errors[:4]))
 
         if tool.consequential:
             try:

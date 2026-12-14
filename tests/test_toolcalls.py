@@ -45,6 +45,13 @@ requires_loop = unittest.skipUnless(
 KEY_ENV = "HELIX_TEST_MODEL_KEY"
 
 
+ECHO_TOOL = {"kind": "builtin", "description": "Echo text",
+             "parameters": {"type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                            "additionalProperties": False}}
+
+
 def tool_call(name, arguments, call_id="call_1"):
     return {"id": call_id, "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)}}
@@ -152,8 +159,7 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         return reply, budget
 
     async def test_declared_tool_call_is_executed_and_fed_back(self):
-        self.write_tools({"echo": {"kind": "builtin", "description": "Echo text"}},
-                         allow=["echo"])
+        self.write_tools({"echo": ECHO_TOOL}, allow=["echo"])
         _ModelHandler.script = [
             {"tool_calls": [tool_call("echo", {"text": "ping"})],
              "finish_reason": "tool_calls"},
@@ -177,7 +183,7 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(budget.finish("completed", "tool loop")["status"], "completed")
 
     async def test_undeclared_tool_is_refused_with_a_receipt_not_executed(self):
-        self.write_tools({"echo": {"kind": "builtin"}}, allow=["echo"])
+        self.write_tools({"echo": ECHO_TOOL}, allow=["echo"])
         called = []
 
         def handler(args):
@@ -202,8 +208,9 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not-registered", tool_message["content"])
 
     async def test_tool_outside_the_allow_list_is_refused(self):
-        self.write_tools({"echo": {"kind": "builtin"},
-                          "files.read_text": {"kind": "builtin"}},
+        self.write_tools({"echo": ECHO_TOOL,
+                          "files.read_text": {"kind": "builtin",
+                                              "parameters": {"type": "object"}}},
                          allow=["echo"])
         _ModelHandler.script = [
             {"tool_calls": [tool_call("files.read_text", {"text": "x"})],
@@ -219,7 +226,12 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names, ["echo"])
 
     async def test_consequential_tool_needs_the_owner_token(self):
-        self.write_tools({"send_message": {"kind": "builtin", "consequential": True}},
+        self.write_tools({"send_message": {
+            "kind": "builtin", "consequential": True,
+            "parameters": {"type": "object",
+                           "properties": {"to": {"type": "string"},
+                                          "text": {"type": "string"}},
+                           "required": ["to"]}}},
                          allow=["send_message"])
         sent = []
         handlers = {"send_message": lambda args: sent.append(dict(args)) or "sent"}
@@ -252,7 +264,7 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tool_receipts()[-1]["decision"], "executed")
 
     async def test_step_cap_bounds_a_tool_loop(self):
-        self.write_tools({"echo": {"kind": "builtin"}}, allow=["echo"])
+        self.write_tools({"echo": ECHO_TOOL}, allow=["echo"])
         _ModelHandler.script = [
             {"tool_calls": [tool_call("echo", {"text": "again"}, call_id="c%d" % i)],
              "finish_reason": "tool_calls"} for i in range(10)
@@ -264,10 +276,10 @@ class ToolCallLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(self.tool_receipts()), 2)
 
     async def test_tool_specs_are_empty_without_an_allow_list(self):
-        self.write_tools({"echo": {"kind": "builtin"}}, allow=[])
+        self.write_tools({"echo": ECHO_TOOL}, allow=[])
         registry = toolbelt.load_registry(self.tools_path)
         self.assertEqual(registry.tool_specs(), [])
-        self.write_tools({"echo": {"kind": "builtin"}}, allow=["echo"])
+        self.write_tools({"echo": ECHO_TOOL}, allow=["echo"])
         specs = toolbelt.load_registry(self.tools_path).tool_specs()
         self.assertEqual([s["function"]["name"] for s in specs], ["echo"])
 

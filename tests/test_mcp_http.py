@@ -96,6 +96,12 @@ class _SseHandler(BaseHTTPRequestHandler):
             result = {"protocolVersion": toolbelt.MCP_PROTOCOL_VERSION,
                       "capabilities": {"tools": {}},
                       "serverInfo": {"name": "fake-sse", "version": "0.0.1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "read_text",
+                                 "description": "Return the text argument",
+                                 "inputSchema": {"type": "object",
+                                                 "properties": {"text": {"type": "string"}},
+                                                 "required": ["text"]}}]}
         elif method == "tools/call":
             arguments = params.get("arguments") or {}
             result = {"content": [{"type": "text",
@@ -182,9 +188,12 @@ class McpHttpTests(unittest.TestCase):
         self.assertFalse(result.get("isError"))
         self.assertEqual(self.receipts_of()[-1]["decision"], "executed")
         self.assertEqual(self.receipts_of()[-1]["source"], "mcp:remote")
-        # initialize, the initialized notification, then tools/call
+        # No schema was declared, so one tools/list fetches it; the HTTP
+        # transport is stateless, so each request re-initialises.
         methods = [entry["body"].get("method") for entry in _SseHandler.seen]
         self.assertEqual(methods, ["initialize", "notifications/initialized",
+                                   "tools/list",
+                                   "initialize", "notifications/initialized",
                                    "tools/call"])
 
     def test_wrong_content_type_is_a_named_refusal(self):

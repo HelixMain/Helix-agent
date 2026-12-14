@@ -54,8 +54,15 @@ def receipts_of(path):
 BASE_CONFIG = {
     "v": 1,
     "allow": ["echo", "files.read_text"],
-    "tools": {"echo": {"kind": "builtin", "description": "Echo text back"},
-              "send_message": {"kind": "builtin", "consequential": True}},
+    "tools": {
+        "echo": {"kind": "builtin", "description": "Echo text back",
+                 "parameters": {"type": "object",
+                                "properties": {"text": {"type": "string"}},
+                                "required": ["text"]}},
+        "send_message": {"kind": "builtin", "consequential": True,
+                         "parameters": {"type": "object",
+                                        "properties": {"to": {"type": "string"}},
+                                        "required": ["to"]}}},
     "skills": [{"name": "greeting", "description": "Say hello", "tools": ["echo"]}],
     "mcp_servers": [{
         "name": "files", "transport": "stdio",
@@ -177,7 +184,9 @@ class ScopingTests(unittest.TestCase):
                                               receipts=self.receipts)[1], "not-allowed")
 
     def test_declared_tool_without_handler_is_refused(self):
-        config = dict(BASE_CONFIG, tools={"ping": {"kind": "builtin"}}, allow=["ping"])
+        config = dict(BASE_CONFIG, allow=["ping"], tools={
+            "ping": {"kind": "builtin",
+                     "parameters": {"type": "object", "properties": {}}}})
         registry = toolbelt.load_registry(write_config(self.tmp, config))
         self.assertEqual(registry.execute("ping", {}, receipts=self.receipts)[1],
                          "no-handler")
