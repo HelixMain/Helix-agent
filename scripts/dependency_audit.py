@@ -69,6 +69,7 @@ LOCAL_MODULES = {
     "param_validate", "provider_health", "provider_select", "toolbelt",
     "tool_health", "tool_history", "acp_adapter", "messaging", "scripts",
     "alerts", "sandbox", "rate_limit", "skill_manager", "automation",
+    "state_backup",
 }
 
 

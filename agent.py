@@ -1775,6 +1775,45 @@ def run_automations_cli(argv: list[str]) -> int:
     return 0
 
 
+def run_backup_cli(argv: list[str]) -> int:
+    """``--backup create|restore|verify|health`` (section 14)."""
+    import state_backup
+    index = argv.index("--backup")
+    action = argv[index + 1] if index + 1 < len(argv) else ""
+    positional = argv[index + 2] if index + 2 < len(argv) else ""
+    try:
+        if action == "create":
+            if not positional:
+                print("--backup create needs an archive path", file=sys.stderr)
+                return 64
+            out = state_backup.create(positional)
+        elif action == "restore":
+            target = _cli_value(argv, "--target", "")
+            if not positional or not target:
+                print("--backup restore needs ARCHIVE --target DIR", file=sys.stderr)
+                return 64
+            out = state_backup.restore(positional, target,
+                                       overwrite="--overwrite" in argv)
+        elif action == "verify":
+            if not positional:
+                print("--backup verify needs an archive path", file=sys.stderr)
+                return 64
+            out = state_backup.verify(positional)
+        elif action == "health":
+            report = state_backup.health(positional or None)
+            print(report["summary"])
+            return state_backup.exit_code(report)
+        else:
+            print("--backup needs create|restore|verify|health", file=sys.stderr)
+            return 64
+    except state_backup.BackupError as exc:
+        print(json.dumps({"refused": exc.code, "detail": exc.detail},
+                         sort_keys=True))
+        return 1
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
 if __name__ == "__main__":
     if "--health" in sys.argv[1:]:
         raise SystemExit(run_health_cli(sys.argv[1:]))
@@ -1784,6 +1823,8 @@ if __name__ == "__main__":
         raise SystemExit(run_skills_cli(sys.argv[1:]))
     if "--automations" in sys.argv[1:]:
         raise SystemExit(run_automations_cli(sys.argv[1:]))
+    if "--backup" in sys.argv[1:]:
+        raise SystemExit(run_backup_cli(sys.argv[1:]))
     if "--identity" in sys.argv[1:]:
         # Ops/acceptance helper: print the identity descriptor both doors
         # use, so two runs can be compared without starting a transport.

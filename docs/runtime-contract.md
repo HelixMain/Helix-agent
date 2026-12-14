@@ -730,6 +730,47 @@ relays (`wss://nos.lol`, `wss://relay.primal.net`), provider APIs, and
 minipae memory relays when configured. The suite itself binds loopback
 sockets in MCP/sandbox tests.
 
+## Backup, restore and health (§14)
+
+`state_backup.py` (`python agent.py --backup create|restore|verify|health`)
+archives helix-agent's OWN durable state from an allow-list, so secrets
+cannot enter by construction. Members: `dedup.json` (hashed ids),
+`history.jsonl` (seq journal), `lifecycle.jsonl`, `receipts.jsonl`,
+`tools.json` (tool/skill/automation declarations incl. vault references;
+an inline secret-like value refuses with `backup-secret-inline`),
+`tool-history/*.jsonl` (digests only). Excluded BY NAME, always: private
+keys / nsec material (`*.nsec`, `*.key`, `*.pem`), provider keys and the
+provider registry (`registry.json`, `*secret*`, `*api-key*`, `*.env`),
+approval material (`approvals.json`, `used-approvals.json`) and ACP
+session files (`sessions/` — decrypted turns). One `.tar.gz` holds a
+`manifest.json` first: schema id/version, created_at, per-member SHA-256
++ size, the excluded-name list and an `archive_digest`.
+
+Restore verifies BEFORE writing: manifest present and well-formed,
+schema/version, the allow-list (excluded or unlisted members refused),
+every member present with matching hash/size, and the re-derived
+`archive_digest`. Named refusals: `backup-corrupt`,
+`backup-manifest-missing`, `backup-manifest-invalid`,
+`backup-schema-version`, `backup-member-missing`, `backup-hash-mismatch`,
+`backup-excluded-member`, `backup-unlisted-member`,
+`backup-target-nonempty`. The target must be empty unless `--overwrite`;
+with overwrite only member paths are replaced, unrelated files are
+untouched, and a failed write rolls back the previous member bytes.
+Health is tri-state — ok (exit 0), fail (1), skip (2, nothing configured
+to check, never a pass) — and re-derives every hash from the archive
+bytes rather than trusting the manifest. Previous-head state (seq
+journal, hashed dedup, v1 tool-history) loads at HEAD after restore;
+proven in `tests/test_state_backup.py` incl. a fresh-process dedup check.
+
+Honest limits: single host — no off-host storage, rotation or encryption
+(keep archives owner-only; integrity-checked, not signed); bounds are
+64 MiB per member / 256 MiB total; a restored process starts with an
+empty in-memory rate-limit window; `tools.json` is backed up as declared
+— keep secrets in it as references (`vault:`/`ref:`/`env:`) only. No DB
+migration framework: the on-disk formats are versioned plain JSON/JSONL
+read tolerantly by HEAD, and a future format change must bump the
+per-file `v` and handle the old shape in its reader.
+
 ## Rate limiting and abuse detection (§13)
 
 `rate_limit.py` enforces per-identity quotas before any model call,
