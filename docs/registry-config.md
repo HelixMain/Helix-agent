@@ -252,6 +252,22 @@ status maps as 401/403 → `PORT_AUTH_FAILED`, 429 → `PORT_RATE_LIMITED`,
 `max_output_tokens` is a cap, not a demand: a caller asking for more gets the
 cap (`_cap_tokens`), because a truncated long answer beats a failed short one.
 
+### Capabilities are checked at the reply too
+
+A declaration is a claim, so the reply is checked against it
+(`provider_select.verify_reply`). `llm.chat` means a reply must carry text or
+a tool call; `llm.json` means the text must parse as JSON. A provider that was
+selected and then answers with silence, or with prose where JSON was promised,
+is a `capability_not_honoured` skip and the next candidate is tried; if none
+honours it the refusal is `PORT_UNSUPPORTED_CAPABILITY` naming the reason. A
+capability this runtime cannot check is `capability_unverifiable` and is
+refused rather than trusted. `chat_completion` asks for `llm.chat` by default;
+a caller wanting structured output asks for `llm.json`.
+
+The refusal code stays truthful: asking for a capability and then failing
+every attempt on timeouts reports `PORT_PROVIDER_ERROR`, because a capability
+is not what blocked the call.
+
 ## Health probes (implemented)
 
 `agent.py --health` probes every slot (or `--role llm`) through the same

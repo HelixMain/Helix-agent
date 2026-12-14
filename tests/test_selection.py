@@ -198,6 +198,92 @@ class FailoverTests(unittest.TestCase):
 
 
 @requires_selection
+class ReplyCapabilityTests(unittest.TestCase):
+    """A capability is checked at the reply, not only at selection."""
+
+    def answer(self, content="ok", calls=None, finish="stop"):
+        message = {"content": content}
+        if calls:
+            message["tool_calls"] = calls
+        return {"choices": [{"message": message, "finish_reason": finish}]}
+
+    def run_with(self, replies, capability="llm.chat", slot_overrides=None):
+        """Each reply (or exception) is what successive candidates return."""
+        seen = []
+        scripted = list(replies)
+
+        async def call(candidate):
+            seen.append(candidate["model"])
+            # The script drives the first candidates; a trailing good reply
+            # keeps the script simple when more candidates qualify.
+            item = scripted.pop(0) if scripted else self.answer("ok")
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        try:
+            result, trail = asyncio.run(select_.run(
+                call, slot(**(slot_overrides or {})), capability))
+            return result, trail, seen, None
+        except select_.SelectionError as exc:
+            return None, getattr(exc, "trail", []), seen, exc
+
+    def test_text_reply_honours_chat(self):
+        result, _, seen, error = self.run_with([self.answer("hello")])
+        self.assertIsNone(error)
+        self.assertEqual(seen, ["primary-model"])
+
+    def test_a_tool_call_without_text_still_honours_chat(self):
+        result, _, _, error = self.run_with(
+            [self.answer("", calls=[{"id": "c1", "type": "function"}])])
+        self.assertIsNone(error)
+
+    def test_silent_reply_is_not_a_capability_pass(self):
+        # Every candidate answers with silence: nothing honours llm.chat.
+        result, trail, seen, error = self.run_with([self.answer("")] * 3)
+        self.assertIsNone(result)
+        self.assertEqual(error.code, select_.PORT_UNSUPPORTED_CAPABILITY)
+        self.assertIn(select_.CAPABILITY_NOT_HONOURED, str(error))
+        self.assertIn("neither content nor a tool call", str(error))
+        self.assertEqual(trail[0]["code"], select_.PORT_UNSUPPORTED_CAPABILITY)
+
+    def test_a_candidate_that_answers_badly_fails_over_to_one_that_answers_well(self):
+        result, trail, seen, error = self.run_with(
+            [self.answer(""), self.answer("real answer")])
+        self.assertIsNone(error)
+        self.assertEqual(result["choices"][0]["message"]["content"], "real answer")
+        self.assertEqual(seen, ["primary-model", "pro-model"])
+
+    def test_json_capability_rejects_non_json_text(self):
+        result, _, _, error = self.run_with([self.answer("sure thing!")],
+                                            capability="llm.json")
+        self.assertIsNone(result)
+        self.assertEqual(error.code, select_.PORT_UNSUPPORTED_CAPABILITY)
+        self.assertIn("not JSON", str(error))
+
+    def test_json_capability_accepts_json_text(self):
+        result, _, _, error = self.run_with([self.answer('{"a": 1}')],
+                                            capability="llm.json")
+        self.assertIsNone(error)
+
+    def test_an_unknown_capability_is_refused_not_trusted(self):
+        result, _, _, error = self.run_with([self.answer("ok")],
+                                            capability="llm.telepathy")
+        self.assertIsNone(result)
+        self.assertEqual(error.code, select_.PORT_UNSUPPORTED_CAPABILITY)
+        self.assertIn(select_.CAPABILITY_UNVERIFIABLE, str(error))
+
+    def test_a_transport_failure_does_not_read_as_a_capability_refusal(self):
+        _, _, _, error = self.run_with(
+            [select_.PortError(select_.PORT_TIMEOUT, "slow")] * 5)
+        self.assertEqual(error.code, select_.PORT_PROVIDER_ERROR)
+
+    def test_no_capability_asked_for_skips_the_reply_check(self):
+        result, _, _, error = self.run_with([self.answer("")], capability=None)
+        self.assertIsNone(error)
+
+
+@requires_selection
 class StatusCodeTests(unittest.TestCase):
     def test_status_codes_map_to_port_codes(self):
         cases = {401: select_.PORT_AUTH_FAILED, 403: select_.PORT_AUTH_FAILED,
@@ -336,6 +422,22 @@ class ChatCompletionFailoverTests(unittest.TestCase):
         self.assertIn("try again", reply["content"])
         self.assertEqual(reply["error_code"], select_.PORT_PROVIDER_ERROR)
         self.assertTrue(reply["attempts"])
+
+    def test_a_declared_capability_is_enforced_on_the_reply_end_to_end(self):
+        calls = []
+
+        async def silent(candidate, payload, key):
+            calls.append(candidate["model"])
+            return {"choices": [{"message": {"content": "   "},
+                                 "finish_reason": "stop"}]}
+
+        with mock.patch.object(agent, "_post_chat", silent):
+            reply = asyncio.run(agent.chat_completion(
+                [{"role": "user", "content": "hi"}]))
+        self.assertIn("try again", reply["content"])
+        self.assertEqual(reply["error_code"], select_.PORT_UNSUPPORTED_CAPABILITY)
+        # Every candidate was tried before giving up.
+        self.assertEqual(calls, ["primary-model", "backup-model", "last-resort"])
 
     def test_tokens_are_capped_by_the_role(self):
         seen = {}

@@ -27,9 +27,15 @@ PORT_PROVIDER_ERROR = "PORT_PROVIDER_ERROR"
 #: Only these may be retried / failed over, per the contract.
 RETRYABLE = frozenset({PORT_RATE_LIMITED, PORT_TIMEOUT, PORT_PROVIDER_ERROR})
 
+#: Skip reasons that mean "this candidate cannot do what was asked".
+_CAPABILITY_REASONS = frozenset({"capability_missing", "capability_not_honoured",
+                                 "capability_unverifiable"})
+
 #: Skip reasons, stable strings for logs and reports.
 DISABLED = "disabled"
 CAPABILITY_MISSING = "capability_missing"
+CAPABILITY_NOT_HONOURED = "capability_not_honoured"
+CAPABILITY_UNVERIFIABLE = "capability_unverifiable"
 DUPLICATE = "duplicate_model"
 NOT_SERVABLE = "adapter_unsupported"
 
@@ -106,6 +112,66 @@ def candidates(slot: dict) -> list[dict]:
     return out
 
 
+def _non_empty(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def verify_reply(capability: str, reply) -> str | None:
+    """Did the reply actually do what the capability promised?
+
+    Selection can only skip a candidate that *declares* it does not serve a
+    capability. A provider that was selected anyway, and then answers with
+    something the capability cannot mean (no text, or text that is not JSON
+    when JSON was asked for), is caught here instead of being passed to the
+    caller as if it were fine.
+
+    Returns ``None`` when the reply honours the capability, else a reason
+    string naming what was missing.
+    """
+    if capability not in CAPABILITY_CHECKS:
+        # Never a silent pass: an unknown capability cannot be verified.
+        return CAPABILITY_UNVERIFIABLE
+    choices = reply.get("choices") if isinstance(reply, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return "reply has no choices"
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    return CAPABILITY_CHECKS[capability](message, first)
+
+
+def _check_chat(message: dict, choice: dict) -> str | None:
+    """llm.chat: a reply must carry text or a tool call, not silence."""
+    if _non_empty(message.get("content")):
+        return None
+    calls = message.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        return None
+    if str(choice.get("finish_reason") or "") == "error":
+        return "reply reports an error"
+    return "reply has neither content nor a tool call"
+
+
+def _check_json(message: dict, choice: dict) -> str | None:
+    """llm.json: the text must parse as JSON, since that is what was asked."""
+    import json
+
+    content = message.get("content")
+    if not _non_empty(content):
+        return "reply has no text to parse as JSON"
+    try:
+        json.loads(content)
+    except (TypeError, ValueError):
+        return "reply text is not JSON"
+    return None
+
+
+#: capability -> reply check. A capability not listed here cannot be verified.
+CAPABILITY_CHECKS = {
+    "llm.chat": _check_chat,
+    "llm.json": _check_json,
+}
+
+
 def _skip_reason(candidate: dict, capability: str | None) -> str | None:
     if not candidate["enabled"]:
         return DISABLED
@@ -117,6 +183,17 @@ def _skip_reason(candidate: dict, capability: str | None) -> str | None:
     return None
 
 
+def _refusal_code(capability: str | None, skips: list[str]) -> str:
+    """A capability refusal only when a capability is what blocked the call.
+
+    Asking for ``llm.chat`` and then failing every attempt on timeouts is a
+    provider failure, not a capability one, and the code has to say so.
+    """
+    if capability and any(skip in _CAPABILITY_REASONS for skip in skips):
+        return PORT_UNSUPPORTED_CAPABILITY
+    return PORT_PROVIDER_ERROR
+
+
 def plan(slot: dict, capability: str | None = None) -> list[tuple[dict, str | None]]:
     """Every candidate with its skip reason (None when it qualifies)."""
     return [(candidate, _skip_reason(candidate, capability))
@@ -126,13 +203,15 @@ def plan(slot: dict, capability: str | None = None) -> list[tuple[dict, str | No
 def select(slot: dict, capability: str | None = None) -> dict:
     """The first candidate that qualifies, or a named refusal listing why not."""
     reasons = []
+    skips = []
     for candidate, reason in plan(slot, capability):
         if reason is None:
             return candidate
+        skips.append(reason)
         reasons.append("%s (%s): %s" % (candidate["model"],
                                         candidate["source"], reason))
-    code = PORT_UNSUPPORTED_CAPABILITY if capability else PORT_PROVIDER_ERROR
-    raise SelectionError(code, slot.get("role", ""), reasons)
+    raise SelectionError(_refusal_code(capability, skips), slot.get("role", ""),
+                         reasons)
 
 
 async def run(call, slot: dict, capability: str | None = None):
@@ -145,8 +224,10 @@ async def run(call, slot: dict, capability: str | None = None):
     """
     trail = []
     reasons = []
+    skips = []
     for candidate, reason in plan(slot, capability):
         if reason is not None:
+            skips.append(reason)
             reasons.append("%s (%s): %s" % (candidate["model"],
                                             candidate["source"], reason))
             continue
@@ -165,12 +246,25 @@ async def run(call, slot: dict, capability: str | None = None):
             reasons.append("%s (%s): %s" % (candidate["model"],
                                             candidate["source"], exc.code))
             continue
+        verdict = verify_reply(capability, result) if capability else None
+        if verdict is not None:
+            # It answered, but not with what the capability means: another
+            # candidate may honour it, so this is a skip and not a pass.
+            trail.append({"model": candidate["model"],
+                          "source": candidate["source"],
+                          "code": PORT_UNSUPPORTED_CAPABILITY,
+                          "retryable": True, "detail": verdict})
+            skips.append(CAPABILITY_NOT_HONOURED)
+            reasons.append("%s (%s): %s (%s)" % (candidate["model"],
+                                                candidate["source"],
+                                                verdict, CAPABILITY_NOT_HONOURED))
+            continue
         trail.append({"model": candidate["model"],
                       "source": candidate["source"], "code": None,
                       "retryable": False, "ok": True})
         return result, trail
-    code = PORT_UNSUPPORTED_CAPABILITY if capability else PORT_PROVIDER_ERROR
-    error = SelectionError(code, slot.get("role", ""), reasons)
+    error = SelectionError(_refusal_code(capability, skips),
+                           slot.get("role", ""), reasons)
     error.trail = trail
     raise error
 

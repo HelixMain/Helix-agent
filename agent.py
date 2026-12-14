@@ -536,8 +536,8 @@ async def _post_chat(candidate: dict, payload: dict, key: str) -> dict:
             provider_select.PORT_PROVIDER_ERROR, "reply is not JSON") from None
 
 
-async def chat_completion(messages: list[dict], *,
-                          tools: list[dict] | None = None) -> dict:
+async def chat_completion(messages: list[dict], *, tools: list[dict] | None = None,
+                          capability: str = "llm.chat") -> dict:
     """One raw model request through the registry-selected provider.
 
     Returns ``{content, tool_calls, finish_reason, model, provider}``. A
@@ -564,7 +564,10 @@ async def chat_completion(messages: list[dict], *,
         return await _post_chat(candidate, payload, key)
 
     try:
-        data, trail = await provider_select.run(attempt, slot)
+        # The capability is asked for and then checked at the reply: a
+        # provider that was selected anyway, and answers with silence or with
+        # text where JSON was promised, is a named refusal, not a result.
+        data, trail = await provider_select.run(attempt, slot, capability)
     except provider_select.PortError as exc:
         log.error("LLM call failed provider=%s code=%s trail=%s",
                   config["provider_id"], exc.code,
@@ -597,9 +600,10 @@ def _cap_tokens(config: dict, candidate: dict) -> int:
     return int(min(cap, slot_cap)) if slot_cap else int(cap)
 
 
-async def call_llm(messages: list[dict]) -> str:
+async def call_llm(messages: list[dict], *,
+                   capability: str = "llm.chat") -> str:
     """Plain text turn (no tools); kept for callers that only want text."""
-    return (await chat_completion(messages))["content"]
+    return (await chat_completion(messages, capability=capability))["content"]
 
 
 # ── Model tool-call loop ────────────────────────────────────────────────────

@@ -448,3 +448,19 @@ The summary carries `ok` (nothing failed) and `complete` (every slot was
 actually contacted), and the text form prints `NOT verified` whenever a slot
 was skipped. Exit codes: `0` verified, `1` something failed, `3` nothing
 failed but not verified.
+
+### Capability checks (reply side)
+
+Selection skips a candidate whose declared `capabilities` exclude what was
+asked. The reply is checked as well, because a declaration is only a claim:
+
+| Capability | The reply must have |
+| --- | --- |
+| `llm.chat` | non-empty `message.content`, or at least one `tool_calls` entry |
+| `llm.json` | `message.content` that parses as JSON |
+
+An answer that fails its check is a `capability_not_honoured` skip and the
+next candidate is tried; when none honours it, the refusal is
+`PORT_UNSUPPORTED_CAPABILITY` with the reason. A capability with no check here
+is `capability_unverifiable` and is refused, never assumed. `chat_completion`
+asks for `llm.chat`; `call_llm(capability="llm.json")` asks for JSON.
