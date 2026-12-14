@@ -1427,7 +1427,36 @@ async def main():
     lifecycle.shutdown("clean-exit", agent=agent_id)
 
 
+def run_health_cli(argv: list[str]) -> int:
+    """``--health``: probe configured providers through the same call policy.
+
+    Prints a summary that separates "nothing failed" from "everything was
+    checked", and exits 0 verified, 1 failed, 3 not verified.
+    """
+    import provider_health
+    roles = None
+    if "--role" in argv:
+        index = argv.index("--role")
+        try:
+            roles = [argv[index + 1]]
+        except IndexError:
+            print("--role needs a role name", file=sys.stderr)
+            return 2
+    try:
+        report = provider_health.run(roles=roles)
+    except config_registry.RegistryError as exc:
+        print("health: %s" % exc, file=sys.stderr)
+        return 1
+    if "--json" in argv:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(provider_health.render(report))
+    return provider_health.exit_code(report)
+
+
 if __name__ == "__main__":
+    if "--health" in sys.argv[1:]:
+        raise SystemExit(run_health_cli(sys.argv[1:]))
     if "--identity" in sys.argv[1:]:
         # Ops/acceptance helper: print the identity descriptor both doors
         # use, so two runs can be compared without starting a transport.

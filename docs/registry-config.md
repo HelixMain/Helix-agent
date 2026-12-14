@@ -251,3 +251,13 @@ status maps as 401/403 → `PORT_AUTH_FAILED`, 429 → `PORT_RATE_LIMITED`,
 
 `max_output_tokens` is a cap, not a demand: a caller asking for more gets the
 cap (`_cap_tokens`), because a truncated long answer beats a failed short one.
+
+## Health probes (implemented)
+
+`agent.py --health` probes every slot (or `--role llm`) through the same
+selection and retry policy the model call uses, reporting `ok` / `fail` /
+`skip` per slot. A skip is never a pass: it means the probe was not
+contacted (no credential, a local adapter, a role another runtime serves).
+The report separates `ok` ("nothing failed") from `complete` ("everything was
+checked"), so a deployment of skips cannot read as verified. Exit `0`
+verified, `1` failed, `3` not verified. See `docs/runtime-contract.md`.

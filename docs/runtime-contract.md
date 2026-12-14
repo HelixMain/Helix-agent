@@ -423,3 +423,28 @@ Not read by helix-agent (mismatches to route):
   vocabulary) are listed in `docs/registry-config.md` for Bino/OMO.
 - SID/acting-hash questions are closed by OMO `ee3e8ac` (see Identity
   continuity); nothing is outstanding for provisioning there.
+
+## Provider selection and health (Wave 6)
+
+`provider_select.py` walks one slot: primary, then the declared tiers in
+promotion order, then the fallbacks; disabled candidates are skipped
+(`disabled`), as are candidates whose declared `capabilities` exclude the
+requested one (`capability_missing`). A non-retryable port code stops at
+once. `agent.chat_completion` uses this path, so a failing primary promotes
+to the next tier before a fallback is touched.
+
+`provider_health.py` probes through the same policy:
+
+```
+agent.py --health [--role ROLE] [--json]
+```
+
+Each slot is probed at its own `health` block (`path`, `method`,
+`expect_status`, `auth`), defaulting to `GET {base_url}/models` with a bearer
+token. `status` is `ok`, `fail` or `skip`; **skip is never a pass** (no
+credential, a local adapter, a role this runtime does not serve, or an
+adapter family it does not implement). Only a retryable code is retried, once.
+The summary carries `ok` (nothing failed) and `complete` (every slot was
+actually contacted), and the text form prints `NOT verified` whenever a slot
+was skipped. Exit codes: `0` verified, `1` something failed, `3` nothing
+failed but not verified.
