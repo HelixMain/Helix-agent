@@ -360,6 +360,7 @@ class AcpServer:
                     "acp",
                     conversation=agent.conversation_slug(sender),
                     steps_used=session.steps_used,
+                    identity_hash=agent.identity_hash(),
                 )
                 try:
                     budget.step("model")

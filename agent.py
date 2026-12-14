@@ -278,6 +278,61 @@ MEMORY_CARD_ID = _derive_card_id()
 MEMORY_NAMESPACE = _MEMORY_NAMESPACE_ENV or memory_namespace_for(MEMORY_CARD_ID)
 
 
+# ── Identity continuity ─────────────────────────────────────────────────────
+# One agent config: SID id + CARD acting hash + card memory namespace +
+# agent pubkey. Both doors (Nostr DM, ACP) call identity_fingerprint(), so
+# the same config yields the same identity hash across runs and transports.
+# Transport and timestamps are deliberately excluded from the hash.
+def card_acting_hash(card: dict | None = None) -> str:
+    card = BUSINESS_CARD if card is None else card
+    if not isinstance(card, dict):
+        return ""
+    for key in ("acting_hash", "actingHash", "card_hash"):
+        value = card.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    # No declared acting hash: hash the acting layer we actually loaded, so
+    # an unchanged card still yields a stable identity (declared hash wins).
+    canonical = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def sid_id(card: dict | None = None) -> str:
+    env_id = os.environ.get("HELIX_SID_ID", "").strip()
+    if env_id:
+        return env_id
+    card = BUSINESS_CARD if card is None else card
+    if isinstance(card, dict):
+        for source in (card, card.get("identity") or {}):
+            if isinstance(source, dict):
+                for key in ("sid_id", "sid", "id"):
+                    value = source.get(key)
+                    if value:
+                        return str(value).strip()
+    return ""
+
+
+def identity_fingerprint(transport: str = "") -> dict:
+    parts = {
+        "v": 1,
+        "sid_id": sid_id(),
+        "card_acting_hash": card_acting_hash(),
+        "memory_namespace": MEMORY_NAMESPACE,
+        "agent_pubkey": PUB_HEX,
+    }
+    digest = hashlib.sha256(json.dumps(parts, sort_keys=True,
+                                       separators=(",", ":")).encode()).hexdigest()
+    result = dict(parts, identity_hash=digest)
+    if transport:
+        result["transport"] = transport  # reporting only, not hashed
+    return result
+
+
+def identity_hash() -> str:
+    return identity_fingerprint()["identity_hash"]
+
+
 def read_omnirouter_key() -> str:
     with open(OMNIROUTER_KEY_FILE) as fh:
         return fh.read().strip()
@@ -854,6 +909,7 @@ async def handle_event(ws, event: dict):
             conversation=conversation_slug(real_sender),
             max_seconds=runtime.task_max_seconds(),
             max_steps=runtime.task_max_steps(),
+            identity_hash=identity_hash(),
         )
         try:
             budget.step("model")
@@ -1029,4 +1085,9 @@ async def main():
 
 
 if __name__ == "__main__":
+    if "--identity" in sys.argv[1:]:
+        # Ops/acceptance helper: print the identity descriptor both doors
+        # use, so two runs can be compared without starting a transport.
+        print(json.dumps(identity_fingerprint(), indent=2, sort_keys=True))
+        raise SystemExit(0)
     asyncio.run(main())

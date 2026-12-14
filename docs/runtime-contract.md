@@ -60,6 +60,7 @@ Value JSON: `{v, namespace: "card/<card_id>", sender, turns: [{role, content}]}`
 | `HELIX_HISTORY_PATH` | `<state dir>/history.jsonl` | Append-only local conversation journal (owner-only). |
 | `HELIX_HISTORY_MAX_BYTES` | `2000000` | Journal size that triggers compaction. |
 | `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION` | `200` | Turns kept per conversation on compaction. |
+| `HELIX_SID_ID` | card identity `sid_id`/`sid`/`id`, else empty | Optional SID character/config id mixed into the identity hash. |
 
 Non-env constants provisioning cannot change yet (model port is a
 later tranche): OmniRouter base URL, key file path, and model id are
@@ -141,6 +142,25 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
   `HELIX_HISTORY_MAX_TURNS_PER_CONVERSATION` turns per conversation and
   trims oldest records until the file fits `HELIX_HISTORY_MAX_BYTES`.
   Triggered on turn count or size, whichever comes first.
+
+## Identity continuity
+
+- One descriptor, one function: `agent.identity_fingerprint()` returns
+  `{sid_id, card_acting_hash, memory_namespace, agent_pubkey, identity_hash}`.
+  `identity_hash` is SHA-256 over the JSON of the first four fields; the
+  transport is reported separately and never hashed.
+- Inputs: `HELIX_SID_ID` (or card identity `sid_id`/`sid`/`id`), the card's
+  declared `acting_hash` (or a SHA-256 of the loaded acting layer when the
+  card carries none), the `mem/card/<card_id>` namespace resolved as
+  above, and the agent pubkey. Changing any of them changes the hash;
+  changing the door (DM vs ACP) or the process does not.
+- Both doors call the same function: DM task receipts and ACP task
+  receipts carry the same `identity_hash` for the same config. The
+  read-only ops surface is `python agent.py --identity`, which prints the
+  descriptor as JSON (no transport, no keys required beyond what is set).
+- Contract need for OMO/SID (not edited here): confirm the emitted env
+  name for the SID id (`HELIX_SID_ID` is what helix-agent reads) and that
+  the CARD `acting_hash` the compiler emits is the value to mix in.
 
 ## Dedup store
 

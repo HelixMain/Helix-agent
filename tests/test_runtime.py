@@ -215,6 +215,7 @@ class DmExecutionLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec["transport"], "nostr-dm")
         self.assertEqual(rec["steps_used"], 1)
         self.assertEqual(rec["conversation"], agent.conversation_slug(pub(2)))
+        self.assertEqual(rec["identity_hash"], agent.identity_hash())
         self.assertNotIn("hello there", json.dumps(rec))
 
     async def test_dm_time_cap_stops_with_receipt_not_silently(self):
@@ -425,6 +426,86 @@ class DurableHistoryTests(unittest.TestCase):
         self.assertLessEqual(len(turns), 2)
         self.assertEqual(turns[-1]["content"], "turn-4")
         self.assertLess(pathlib.Path(self.history).stat().st_size, 4096)
+
+
+@requires_runtime
+class IdentityContinuityTests(unittest.TestCase):
+    """Same agent config -> same identity hash across runs and transports."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="helix-identity-")
+        card_path = pathlib.Path(self.tmp) / "card.json"
+        card_path.write_text(json.dumps({
+            "format": "business-card/0.2",
+            "acting_hash": "act-1234567890",
+            "identity": {"name": "Acme", "sid_id": "sid-card-7"},
+        }))
+        self.env = {
+            "HELIX_NSEC_HEX": sec(2).hex(),
+            "HELIX_PUBKEY_HEX": pub(2),
+            "HELIX_CARD": str(card_path),
+            "HELIX_CARD_ID": "card-77",
+            "HELIX_SID_ID": "sid-abc",
+            "HELIX_LOG_PATH": str(pathlib.Path(self.tmp) / "agent.log"),
+            "HELIX_DEDUP_PATH": str(pathlib.Path(self.tmp) / "seen.json"),
+            "HELIX_STATE_DIR": str(pathlib.Path(self.tmp) / "state"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def _run(self, code, env=None):
+        merged = dict(os.environ)
+        for key in list(merged):
+            if key.startswith("HELIX_") or key.startswith("NIPAE_"):
+                merged.pop(key)
+        merged.update(self.env)
+        merged.update(env or {})
+        result = __import__("subprocess").run(
+            [sys.executable, "-c", code], cwd=str(REPO_ROOT), env=merged,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def _identity(self, env=None):
+        return self._run("import json, agent; "
+                         "print(json.dumps(agent.identity_fingerprint()))", env)
+
+    def test_same_config_same_hash_in_two_processes(self):
+        first = self._identity()
+        second = self._identity()
+        self.assertEqual(first["identity_hash"], second["identity_hash"])
+        self.assertEqual(first["sid_id"], "sid-abc")
+        self.assertEqual(first["card_acting_hash"], "act-1234567890")
+        self.assertEqual(first["memory_namespace"], "card/card-77")
+        self.assertEqual(first["agent_pubkey"], pub(2))
+
+    def test_changed_agent_config_changes_hash(self):
+        base = self._identity()["identity_hash"]
+        sid = self._identity({"HELIX_SID_ID": "sid-other"})["identity_hash"]
+        card = self._identity({"HELIX_CARD_ID": "card-88"})["identity_hash"]
+        self.assertNotEqual(base, sid)
+        self.assertNotEqual(base, card)
+
+    def test_transport_is_not_part_of_the_hash(self):
+        dm = self._run("import json, agent; "
+                       "print(json.dumps(agent.identity_fingerprint('nostr-dm')))")
+        acp = self._run("import json, agent; "
+                        "print(json.dumps(agent.identity_fingerprint('acp')))")
+        self.assertEqual(dm["identity_hash"], acp["identity_hash"])
+        self.assertEqual(dm["transport"], "nostr-dm")
+        self.assertEqual(acp["transport"], "acp")
+
+    def test_identity_flag_is_the_shared_ops_surface(self):
+        merged = dict(os.environ)
+        for key in list(merged):
+            if key.startswith("HELIX_") or key.startswith("NIPAE_"):
+                merged.pop(key)
+        merged.update(self.env)
+        result = __import__("subprocess").run(
+            [sys.executable, "agent.py", "--identity"], cwd=str(REPO_ROOT),
+            env=merged, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["identity_hash"], self._identity()["identity_hash"])
 
 
 if __name__ == "__main__":

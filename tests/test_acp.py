@@ -341,6 +341,14 @@ class AcpAdapterTests(unittest.TestCase):
         self.assertEqual(receipts[-1]["transport"], "acp")
         self.assertEqual(receipts[-1]["steps_used"], 1)
         self.assertEqual(receipts[-1]["max_steps"], 1)
+        # Identity continuity: the ACP door stamps the same config-derived
+        # identity hash as the DM door / ops surface (agent.py --identity).
+        expected = json.loads(subprocess.run(
+            [sys.executable, "agent.py", "--identity"], cwd=str(REPO_ROOT),
+            env=self._base_env(), capture_output=True, text=True, timeout=60,
+        ).stdout)
+        for receipt in receipts:
+            self.assertEqual(receipt["identity_hash"], expected["identity_hash"])
 
     def test_interrupted_task_resumes_after_process_restart(self):
         client_a = self._spawn_wrapped(
