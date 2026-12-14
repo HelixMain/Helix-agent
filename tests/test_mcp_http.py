@@ -41,12 +41,14 @@ TOKEN_ENV = "HELIX_TEST_SSE_TOKEN"
 
 
 class _SseHandler(BaseHTTPRequestHandler):
-    mode = "ok"            # ok | wrong_type | malformed | slow | auth
+    mode = "ok"            # ok | wrong_type | malformed | slow | auth | drop_once | always_drop
     seen: list = []
     protocol_version = "HTTP/1.0"   # close per request: no lingering test sockets
 
-    def _sse(self, payload: dict, status: int = 200) -> None:
-        body = ("event: message\ndata: " + json.dumps(payload) + "\n\n").encode()
+    def _sse(self, payload: dict, status: int = 200,
+             event_id: str | None = None) -> None:
+        prefix = ("id: %s\n" % event_id) if event_id else ""
+        body = (prefix + "event: message\ndata: " + json.dumps(payload) + "\n\n").encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
@@ -61,7 +63,8 @@ class _SseHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) or b"{}"
         body = json.loads(raw)
         type(self).seen.append({"body": body,
-                                "auth": self.headers.get("Authorization", "")})
+                                "auth": self.headers.get("Authorization", ""),
+                                "last_event_id": self.headers.get("Last-Event-ID", "")})
         method = body.get("method")
         if method == "notifications/initialized":
             self.send_response(204)
@@ -92,6 +95,25 @@ class _SseHandler(BaseHTTPRequestHandler):
             return
 
         params = body.get("params") or {}
+        if method == "tools/call" and type(self).mode in ("drop_once", "always_drop"):
+            resume = self.headers.get("Last-Event-ID", "")
+            if type(self).mode == "drop_once" and resume:
+                # Replay after the last event the client saw.
+                self._sse({"jsonrpc": "2.0", "id": body.get("id"),
+                           "result": {"content": [{"type": "text",
+                                                   "text": "resumed:%s" % resume}],
+                                      "isError": False}},
+                          event_id="8")
+                return
+            # Send one event, then end the stream with no reply.
+            payload = (b"id: 7\nevent: message\ndata: "
+                       b'{"jsonrpc":"2.0","method":"notifications/progress"}\n\n')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if method == "initialize":
             result = {"protocolVersion": toolbelt.MCP_PROTOCOL_VERSION,
                       "capabilities": {"tools": {}},
@@ -107,6 +129,9 @@ class _SseHandler(BaseHTTPRequestHandler):
             result = {"content": [{"type": "text",
                                    "text": str(arguments.get("text", ""))}],
                       "isError": False}
+            self._sse({"jsonrpc": "2.0", "id": body.get("id"), "result": result},
+                      event_id="9")
+            return
         else:
             self._sse({"jsonrpc": "2.0", "id": body.get("id"),
                        "error": {"code": -32601, "message": "method not found"}})
@@ -142,11 +167,16 @@ class _SseServer:
             pass
 
 
+SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}},
+          "required": ["text"]}
+
+
 def config(url, *, tools=None, auth_ref=None, timeout_sec=5):
     server = {"name": "remote", "transport": "http", "url": url,
               "timeout_sec": timeout_sec,
               "tools": tools or [{"name": "read_text",
-                                  "description": "Return the text argument"}]}
+                                  "description": "Return the text argument",
+                                  "parameters": SCHEMA}]}
     if auth_ref is not None:
         server["auth_ref"] = auth_ref
     return {"v": 1, "allow": ["remote.read_text"], "mcp_servers": [server]}
@@ -188,12 +218,10 @@ class McpHttpTests(unittest.TestCase):
         self.assertFalse(result.get("isError"))
         self.assertEqual(self.receipts_of()[-1]["decision"], "executed")
         self.assertEqual(self.receipts_of()[-1]["source"], "mcp:remote")
-        # No schema was declared, so one tools/list fetches it; the HTTP
-        # transport is stateless, so each request re-initialises.
+        # The schema is declared in config, so no tools/list round trip:
+        # initialize, the initialized notification, then tools/call.
         methods = [entry["body"].get("method") for entry in _SseHandler.seen]
         self.assertEqual(methods, ["initialize", "notifications/initialized",
-                                   "tools/list",
-                                   "initialize", "notifications/initialized",
                                    "tools/call"])
 
     def test_wrong_content_type_is_a_named_refusal(self):
@@ -256,6 +284,36 @@ class McpHttpTests(unittest.TestCase):
                                           receipts=self.receipts)
         self.assertFalse(ok)
         self.assertEqual(reason, "mcp-auth-unresolved")
+
+    def test_dropped_stream_resumes_with_last_event_id(self):
+        with _SseServer("drop_once") as server:
+            registry = self.registry(config(server.url))
+            ok, result = registry.execute("remote.read_text", {"text": "x"},
+                                          receipts=self.receipts)
+        self.assertTrue(ok, result)
+        call_attempts = [entry for entry in _SseHandler.seen
+                         if entry["body"].get("method") == "tools/call"]
+        self.assertEqual(len(call_attempts), 2)
+        self.assertEqual(call_attempts[0]["last_event_id"], "")
+        self.assertEqual(call_attempts[1]["last_event_id"], "7")
+        self.assertEqual(result["content"][0]["text"], "resumed:7")
+        # One executed receipt: a resumed stream is one call, not two.
+        decisions = [r["decision"] for r in self.receipts_of()
+                     if r.get("tool") == "remote.read_text"]
+        self.assertEqual(decisions, ["executed"])
+
+    def test_unresumable_stream_is_a_named_refusal(self):
+        with _SseServer("always_drop") as server:
+            registry = self.registry(config(server.url))
+            ok, reason = registry.execute("remote.read_text", {"text": "x"},
+                                          receipts=self.receipts)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "mcp-stream-truncated")
+        self.assertEqual(self.receipts_of()[-1]["reason"], "mcp-stream-truncated")
+        # Bounded: one request plus MAX_RESUMES (2) resumes, never endless.
+        self.assertEqual(len([e for e in _SseHandler.seen
+                              if e["body"].get("method") == "tools/call"]),
+                         1 + toolbelt.McpHttpClient.MAX_RESUMES)
 
     def test_stdio_transport_still_works(self):
         fake = str(pathlib.Path(__file__).resolve().parent / "fake_mcp_server.py")

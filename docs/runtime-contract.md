@@ -299,6 +299,13 @@ refusal (`registry-missing`, `role-missing`, `model-missing`,
   `text/event-stream` whose `data:` frames carry the JSON-RPC message.
   Credentials come from `auth_ref` (`{"kind": "env"|"file", ...}`), never
   inline; a declared `timeout_sec` bounds each request.
+- A dropped stream is resumed, not truncated: the client records the last
+  SSE `id:` and re-POSTs the same request with `Last-Event-ID`, up to
+  `McpHttpClient.MAX_RESUMES` (2) attempts. One resumed call is one
+  receipt. If the stream still has not produced the reply, the refusal is
+  `mcp-stream-truncated`; a stream that ends before any event with no
+  reply is `mcp-unreachable` (or `mcp-timeout` when the cause was a
+  timeout).
 - Transport failures are named refusals with a receipt, never an empty
   result: `mcp-unreachable`, `mcp-timeout`, `mcp-content-type`,
   `mcp-malformed-event`, `mcp-http-status`, `mcp-unknown-reply`,

@@ -492,6 +492,18 @@ class McpAuthUnresolved(McpError):
     code = "mcp-auth-unresolved"
 
 
+class McpStreamTruncated(McpError):
+    code = "mcp-stream-truncated"
+
+
+class _StreamTruncated(Exception):
+    """Internal: the SSE stream ended without the reply; resumable."""
+
+    def __init__(self, last_id: str | None, cause: BaseException | None = None):
+        self.last_id = last_id
+        self.cause = cause
+
+
 # ── MCP over stdio ───────────────────────────────────────────────────────────
 class McpStdioClient:
     """Minimal MCP client: newline-delimited JSON-RPC 2.0 over a child's stdio.
@@ -610,6 +622,9 @@ class McpHttpClient:
     """
 
     MAX_BODY = 8 * 1024 * 1024
+    # A dropped stream is resumed this many times before it becomes a
+    # named refusal, so a tool result is never silently truncated.
+    MAX_RESUMES = 2
 
     def __init__(self, url: str, *, auth_ref: dict | None = None,
                  timeout: float = 20.0):
@@ -630,9 +645,11 @@ class McpHttpClient:
             self.headers["Authorization"] = "Bearer " + token
 
     # -- transport -------------------------------------------------------
-    def _post(self, payload: dict) -> bytes:
+    def _post(self, payload: dict, *, extra_headers: dict | None = None) -> bytes:
         body = json.dumps(payload, separators=(",", ":")).encode()
-        request = urllib.request.Request(self.url, data=body, headers=self.headers,
+        headers = dict(self.headers)
+        headers.update(extra_headers or {})
+        request = urllib.request.Request(self.url, data=body, headers=headers,
                                          method="POST")
         try:
             resp = urllib.request.urlopen(request, timeout=self.timeout)
@@ -676,7 +693,9 @@ class McpHttpClient:
         return message.get("result")
 
     def _read_sse(self, resp, req_id: int):
+        """Read frames to the reply; record ``id:`` for Last-Event-ID resume."""
         data_lines: list[str] = []
+        last_id: str | None = None
 
         def flush():
             if not data_lines:
@@ -685,52 +704,82 @@ class McpHttpClient:
             data_lines.clear()
             return self._unwrap(self._parse(payload), req_id)
 
-        for raw in resp:
-            line = raw.decode("utf-8", "replace").rstrip("\r\n")
-            if not line:
-                result = flush()
-                if result is not None:
-                    return result
-                continue
-            if line.startswith(":"):
-                continue
-            field, _, value = line.partition(":")
-            if field == "data":
-                data_lines.append(value[1:] if value.startswith(" ") else value)
+        try:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not line:
+                    result = flush()
+                    if result is not None:
+                        return result
+                    continue
+                if line.startswith(":"):
+                    continue
+                field, _, value = line.partition(":")
+                if field == "id":
+                    last_id = value.strip() or last_id
+                elif field == "data":
+                    data_lines.append(value[1:] if value.startswith(" ") else value)
+        except (socket.timeout, TimeoutError, OSError) as exc:
+            raise _StreamTruncated(last_id, exc) from None
         result = flush()
         if result is not None:
             return result
-        raise McpUnknownReply("no reply for request %d in stream" % req_id)
+        raise _StreamTruncated(last_id)
 
     def request(self, method: str, params: dict | None = None):
         self._next_id += 1
         req_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method,
                    "params": params or {}}
-        resp = self._post(payload)
-        try:
-            content_type = getattr(resp, "content_type", "")
-            if content_type == "application/json":
-                raw = resp.read(self.MAX_BODY)
-                result = self._unwrap(self._parse(raw.decode("utf-8", "replace")),
-                                      req_id)
-                if result is None:
-                    raise McpMalformedEvent("reply id does not match request %d" % req_id)
-                return result
-            if content_type == "text/event-stream":
-                return self._read_sse(resp, req_id)
-            raise McpContentType("unexpected content type %r" % (content_type or ""))
-        except McpError:
-            raise
-        except (socket.timeout, TimeoutError):
-            raise McpTimeout("reply timed out") from None
-        except OSError as exc:
-            raise McpUnreachable(type(exc).__name__) from None
-        finally:
+        last_id: str | None = None
+        last_cause: BaseException | None = None
+        for attempt in range(self.MAX_RESUMES + 1):
+            headers = {"Last-Event-ID": last_id} if last_id else None
+            resp = self._post(payload, extra_headers=headers)
             try:
-                resp.close()
-            except Exception:
-                pass
+                content_type = getattr(resp, "content_type", "")
+                if content_type == "application/json":
+                    raw = resp.read(self.MAX_BODY)
+                    result = self._unwrap(self._parse(raw.decode("utf-8", "replace")),
+                                          req_id)
+                    if result is None:
+                        raise McpMalformedEvent(
+                            "reply id does not match request %d" % req_id)
+                    return result
+                if content_type == "text/event-stream":
+                    try:
+                        return self._read_sse(resp, req_id)
+                    except _StreamTruncated as exc:
+                        last_id = exc.last_id or last_id
+                        last_cause = exc.cause
+                        if attempt >= self.MAX_RESUMES:
+                            break
+                        log.warning("mcp: stream ended early (attempt %d/%d, "
+                                    "last event %s) — resuming",
+                                    attempt + 1, self.MAX_RESUMES + 1,
+                                    last_id or "none")
+                        continue
+                else:
+                    raise McpContentType("unexpected content type %r"
+                                         % (content_type or ""))
+            except McpError:
+                raise
+            except (socket.timeout, TimeoutError):
+                raise McpTimeout("reply timed out") from None
+            except OSError as exc:
+                raise McpUnreachable(type(exc).__name__) from None
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        # Resumes exhausted (or no further resume is possible).
+        if last_id is None:
+            if isinstance(last_cause, (socket.timeout, TimeoutError)):
+                raise McpTimeout("reply timed out") from None
+            raise McpUnreachable("stream closed before the reply")
+        raise McpStreamTruncated(
+            "stream ended before the reply after event %s" % last_id)
 
     def notify(self, method: str, params: dict | None = None) -> None:
         # A notification has no id; servers may answer 202/204 or nothing.
