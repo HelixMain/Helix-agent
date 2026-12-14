@@ -109,6 +109,22 @@ class AcpClient:
                 texts.append((update.get("content") or {}).get("text"))
         return texts
 
+    def updates(self, session_id=None):
+        """All session/update variants with text, in arrival order."""
+        out = []
+        for note in self.notifications:
+            if note.get("method") != "session/update":
+                continue
+            params = note.get("params") or {}
+            if session_id and params.get("sessionId") != session_id:
+                continue
+            update = params.get("update") or {}
+            kind = update.get("sessionUpdate")
+            text = (update.get("content") or {}).get("text")
+            if kind and text is not None:
+                out.append((kind, text))
+        return out
+
     def wait_exit(self, timeout=15):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -162,6 +178,10 @@ class _RecordingMemoryClient:
 agent._memory_client_override = _RecordingMemoryClient()
 
 async def _fake_llm(messages):
+    log_path = os.environ.get("ACP_TEST_LLM_LOG")
+    if log_path:
+        with open(log_path, "a") as fh:
+            fh.write(json.dumps({"messages": messages}) + "\\n")
     if os.environ.get("ACP_TEST_FAKE_MODE") == "delay":
         await asyncio.sleep(2)
     return "hello from acp test"
@@ -194,6 +214,7 @@ class AcpAdapterTests(unittest.TestCase):
             "HELIX_PUBKEY_HEX": pub(2),
             "HELIX_LOG_PATH": self._tmp_path("agent.log"),
             "HELIX_DEDUP_PATH": self._tmp_path("seen.json"),
+            "HELIX_STATE_DIR": self._tmp_path("state"),
             "HELIX_CARD": "",
         })
         return env
@@ -240,7 +261,7 @@ class AcpAdapterTests(unittest.TestCase):
         self.assertEqual(result["protocolVersion"], 1)
         self.assertEqual(result["agentInfo"]["name"], "helix-agent")
         self.assertEqual(result["authMethods"], [])
-        self.assertFalse(result["agentCapabilities"]["loadSession"])
+        self.assertTrue(result["agentCapabilities"]["loadSession"])
 
         new = client.request("session/new", {"cwd": self._tmp, "mcpServers": []})
         self.assertIn("result", new, new)
@@ -320,6 +341,65 @@ class AcpAdapterTests(unittest.TestCase):
         self.assertEqual(receipts[-1]["transport"], "acp")
         self.assertEqual(receipts[-1]["steps_used"], 1)
         self.assertEqual(receipts[-1]["max_steps"], 1)
+
+    def test_interrupted_task_resumes_after_process_restart(self):
+        client_a = self._spawn_wrapped(
+            fake_mode="delay",
+            updates={"ACP_TEST_LLM_LOG": self._tmp_path("llm-a.jsonl")})
+        init = self._initialize(client_a)
+        self.assertTrue(init["result"]["agentCapabilities"]["loadSession"])
+        session_id = client_a.request(
+            "session/new", {"cwd": self._tmp, "mcpServers": []})["result"]["sessionId"]
+        req_id = client_a._next_id
+        client_a._next_id += 1
+        client_a.send({"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+                       "params": {"sessionId": session_id,
+                                  "prompt": [{"type": "text", "text": "remember the codeword blue-fin"}]}})
+        # Wait until the user turn is on disk (written before the model call),
+        # then kill the process to simulate a crash mid-task.
+        deadline = time.monotonic() + 10
+        state_path = pathlib.Path(self._tmp_path("state")) / "sessions" / (session_id + ".json")
+        while time.monotonic() < deadline:
+            if state_path.exists():
+                state = json.loads(state_path.read_text())
+                if state.get("status") == "running":
+                    break
+            time.sleep(0.05)
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["status"], "running")
+        self.assertEqual(state["turns"][-1]["content"], "remember the codeword blue-fin")
+        client_a.proc.kill()
+        client_a.proc.wait(timeout=10)
+
+        # New process, same state dir: load the session and continue.
+        client_b = self._spawn_wrapped(
+            updates={"ACP_TEST_LLM_LOG": self._tmp_path("llm-b.jsonl")})
+        self.assertIn("result", self._initialize(client_b))
+        load = client_b.request("session/load", {
+            "sessionId": session_id, "cwd": self._tmp, "mcpServers": []})
+        self.assertIn("result", load, load)
+        self.assertEqual(load["result"], {})
+        self.assertEqual(client_b.updates(session_id),
+                         [("user_message_chunk", "remember the codeword blue-fin")])
+        resumed_state = json.loads(state_path.read_text())
+        self.assertEqual(resumed_state["status"], "interrupted")
+
+        resp = client_b.request("session/prompt", {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "what is the codeword?"}]})
+        self.assertEqual(resp["result"]["stopReason"], "end_turn")
+        calls = [json.loads(line) for line in
+                 pathlib.Path(self._tmp_path("llm-b.jsonl")).read_text().splitlines() if line.strip()]
+        # Same conversation/context survived the restart: the interrupted
+        # user turn is the first message sent to the model in the new process.
+        self.assertEqual(calls[-1]["messages"][0],
+                         {"role": "user", "content": "remember the codeword blue-fin"})
+        self.assertEqual(calls[-1]["messages"][-1],
+                         {"role": "user", "content": "what is the codeword?"})
+        final_state = json.loads(state_path.read_text())
+        self.assertEqual(final_state["status"], "active")
+        self.assertEqual([t["role"] for t in final_state["turns"]],
+                         ["user", "user", "assistant"])
 
     def test_bad_identity_fails_closed(self):
         client = self._spawn_direct(remove=("HELIX_NSEC_HEX", "HELIX_PUBKEY_HEX"))

@@ -15,9 +15,11 @@ protocol messages only. See docs/acp-openbot.md for the full contract.
 """
 import asyncio
 import json
+import logging
 import secrets
 import sys
 import threading
+import time
 
 import agent
 import helix_runtime as runtime
@@ -26,6 +28,7 @@ PROTOCOL_VERSION = 1
 AGENT_NAME = "helix-agent"
 AGENT_TITLE = "Helix Agent"
 AGENT_VERSION = "0.1.0"
+log = logging.getLogger("helix-agent")
 
 # JSON-RPC / ACP error codes (spec: protocol/v1/error.mdx)
 PARSE_ERROR = -32700
@@ -47,12 +50,41 @@ def _identity_ok() -> bool:
 
 
 class AcpSession:
-    def __init__(self, session_id: str, cwd: str):
+    def __init__(self, session_id: str, cwd: str, *, context=None,
+                 created_at: float | None = None, status: str = "active",
+                 steps_used: int = 0):
         self.id = session_id
         self.cwd = cwd
         self.cancelled = asyncio.Event()
         self.lock = asyncio.Lock()
-        self.steps_used = 0
+        self.context = [dict(t) for t in (context or [])]
+        self.created_at = time.time() if created_at is None else created_at
+        self.status = status
+        self.steps_used = max(0, int(steps_used))
+
+    def snapshot(self) -> dict:
+        """Serialisable session state; this is the on-disk resume contract."""
+        return {
+            "v": 1,
+            "kind": "acp-session",
+            "session_id": self.id,
+            "cwd": self.cwd,
+            "created_at": round(self.created_at, 3),
+            "status": self.status,
+            "steps_used": self.steps_used,
+            "turns": [
+                {
+                    "role": t.get("role", "user"),
+                    "content": t.get("content", ""),
+                    "ts": t.get("ts"),
+                    "message_id": t.get("message_id", ""),
+                }
+                for t in self.context
+            ],
+        }
+
+    def persist(self) -> bool:
+        return runtime.save_session_state(self.snapshot())
 
 
 class AcpServer:
@@ -97,7 +129,7 @@ class AcpServer:
         await self._respond(req_id, {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False},
                 "mcpCapabilities": {"http": False, "sse": False},
             },
@@ -120,8 +152,81 @@ class AcpServer:
             await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: MCP servers not supported by this agent")
             return
         session_id = "sess_" + secrets.token_hex(8)
-        self.sessions[session_id] = AcpSession(session_id, params["cwd"])
+        # Seed the per-session context from the agent's card-namespace memory
+        # so a new ACP session continues the same conversation history as the
+        # other doors; from here the on-disk session state is authoritative.
+        seed = [
+            {"role": t["role"], "content": t["content"], "ts": None, "message_id": ""}
+            for t in agent.get_context(agent.PUB_HEX)
+        ]
+        session = AcpSession(session_id, params["cwd"], context=seed)
+        session.persist()
+        self.sessions[session_id] = session
         await self._respond(req_id, {"sessionId": session_id})
+
+    async def _handle_session_load(self, req_id, params):
+        """ACP v1 session/load: restore a session from disk and replay it."""
+        if not _identity_ok():
+            await self._respond_error(req_id, AUTH_REQUIRED, "Authentication required: helix-agent identity not configured")
+            return
+        if not isinstance(params, dict):
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: params object required")
+            return
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: sessionId (string) required")
+            return
+        cwd = params.get("cwd")
+        if not isinstance(cwd, str):
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: cwd (string) required")
+            return
+        mcp_servers = params.get("mcpServers", [])
+        if not isinstance(mcp_servers, list):
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: mcpServers must be a list")
+            return
+        if mcp_servers:
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: MCP servers not supported by this agent")
+            return
+        state = runtime.load_session_state(session_id)
+        if state is None:
+            await self._respond_error(req_id, RESOURCE_NOT_FOUND, "Resource not found", {"sessionId": session_id})
+            return
+        if state.get("cwd") != cwd:
+            await self._respond_error(req_id, INVALID_PARAMS, "Invalid params: cwd does not match session")
+            return
+        turns = state.get("turns") if isinstance(state.get("turns"), list) else []
+        clean_turns = [
+            {"role": t.get("role", "user"), "content": t.get("content", ""),
+             "ts": t.get("ts"), "message_id": t.get("message_id", "")}
+            for t in turns
+            if isinstance(t, dict) and isinstance(t.get("content"), str)
+        ]
+        session = AcpSession(
+            session_id, cwd, context=clean_turns,
+            created_at=state.get("created_at") if isinstance(state.get("created_at"), (int, float)) else None,
+            steps_used=int(state.get("steps_used") or 0),
+        )
+        if state.get("status") == "running":
+            # The previous process stopped mid-task. Record that on disk and
+            # continue from the persisted context instead of losing it.
+            session.status = "interrupted"
+            session.persist()
+            log.info("ACP session %s resumed after interruption with %d turn(s)",
+                     session_id, len(clean_turns))
+        self.sessions[session_id] = session
+        # Spec: replay the entire conversation as session/update before the
+        # session/load response, then continue as if never interrupted.
+        for index, turn in enumerate(clean_turns):
+            update_kind = "user_message_chunk" if turn.get("role") == "user" else "agent_message_chunk"
+            await self._notify("session/update", {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": update_kind,
+                    "messageId": turn.get("message_id") or f"msg_replay_{index}",
+                    "content": {"type": "text", "text": turn.get("content", "")},
+                },
+            })
+        await self._respond(req_id, {})
 
     def _extract_prompt_text(self, params):
         """Return (text, None) or (None, error_message). Spec content.mdx shapes."""
@@ -216,12 +321,14 @@ class AcpServer:
             return
         if method == "session/new":
             await self._handle_session_new(req_id, params)
+        elif method == "session/load":
+            await self._handle_session_load(req_id, params)
         elif method == "session/prompt":
             await self._handle_session_prompt(req_id, params)
         else:
-            # Not advertised/implemented: session/load (loadSession=false),
-            # session/resume|list|delete|set_*, authenticate, auth/*, logout,
-            # fs/*, terminal/*, and any unknown method.
+            # Not advertised/implemented: session/resume|list|delete|set_*,
+            # authenticate, auth/*, logout, fs/*, terminal/*, and any
+            # unknown method.
             await self._respond_error(req_id, METHOD_NOT_FOUND, "Method not found")
 
     async def _cap_stop(self, session: AcpSession, req_id, text: str) -> None:
@@ -257,19 +364,34 @@ class AcpServer:
                 try:
                     budget.step("model")
                     session.steps_used = budget.steps_used
-                    messages = agent.get_context(sender) + [{"role": "user", "content": text}]
+                    # Persist the user turn and a "running" marker before the
+                    # model call, so a process killed mid-task can be resumed
+                    # from disk with the same context (ACP session/load).
+                    user_turn = {"role": "user", "content": text,
+                                 "ts": round(time.time(), 3), "message_id": ""}
+                    session.context.append(user_turn)
+                    session.status = "running"
+                    session.persist()
+                    messages = [{"role": t["role"], "content": t["content"]}
+                                for t in session.context]
                     reply = await asyncio.wait_for(
                         self.llm_caller(messages), timeout=budget.remaining())
                 except asyncio.TimeoutError:
                     budget.finish("time_cap", "model call exceeded task time limit")
+                    session.status = "active"
+                    session.persist()
                     await self._cap_stop(session, req_id, agent.cap_reply("time", budget))
                     return
                 except runtime.CapExceeded as exc:
                     budget.finish_from_error(exc)
+                    session.status = "active"
+                    session.persist()
                     await self._cap_stop(session, req_id, agent.cap_reply(exc.cap, budget))
                     return
                 except Exception:
                     budget.finish("error", "llm caller failed")
+                    session.status = "active"
+                    session.persist()
                     if session.cancelled.is_set():
                         await self._respond(req_id, {"stopReason": "cancelled"})
                     else:
@@ -277,8 +399,16 @@ class AcpServer:
                     return
                 if session.cancelled.is_set():
                     budget.finish("cancelled", "client cancelled")
+                    session.status = "active"
+                    session.persist()
                     await self._respond(req_id, {"stopReason": "cancelled"})
                     return
+                message_id = "msg_" + secrets.token_hex(4)
+                session.context.append({"role": "assistant", "content": reply,
+                                        "ts": round(time.time(), 3),
+                                        "message_id": message_id})
+                session.status = "active"
+                session.persist()
                 agent.store_turn(sender, "user", text)
                 agent.store_turn(sender, "assistant", reply)
                 budget.finish("completed", "prompt")
@@ -286,7 +416,7 @@ class AcpServer:
                     "sessionId": session.id,
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "messageId": "msg_" + secrets.token_hex(4),
+                        "messageId": message_id,
                         "content": {"type": "text", "text": reply},
                     },
                 })

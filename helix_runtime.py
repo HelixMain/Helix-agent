@@ -352,3 +352,48 @@ def audit_approval(action: str, params, ok: bool, reason: str, *,
         record.update(extra)
     _append_jsonl(Path(receipts) if receipts else receipts_path(), record)
     return record
+
+
+# ── On-disk task/session state (interruption + resumption) ──────────────────
+_STATE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def _state_file(kind: str, name: str) -> Path:
+    """Safe per-name state file; odd names are hashed, never path-injected."""
+    safe = name if name and set(name) <= _STATE_CHARS and len(name) <= 128 else short_id(name, 32)
+    return state_dir() / kind / (safe + ".json")
+
+
+def save_state(kind: str, name: str, state: dict) -> bool:
+    """Atomically persist a JSON state document (owner-only, 0600)."""
+    path = _state_file(kind, name)
+    payload = dict(state)
+    payload.setdefault("v", 1)
+    payload["updated_at"] = round(time.time(), 3)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        return True
+    except OSError as exc:
+        log.warning("runtime: could not save %s state: %s", kind, type(exc).__name__)
+        return False
+
+
+def load_state(kind: str, name: str) -> dict | None:
+    try:
+        data = json.loads(_state_file(kind, name).read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def save_session_state(state: dict) -> bool:
+    session_id = state.get("session_id") or ""
+    return save_state("sessions", session_id, state)
+
+
+def load_session_state(session_id: str) -> dict | None:
+    return load_state("sessions", session_id)

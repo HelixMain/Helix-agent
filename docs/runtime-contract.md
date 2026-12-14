@@ -104,6 +104,20 @@ code constants in `agent.py` (`OMNIROUTER_BASE`, `OMNIROUTER_KEY_FILE`,
 - If no identity secret is configured, approvals cannot be issued and every
   consequential action is refused (`not-configured`), fail-closed.
 
+## On-disk state (interruption, resumption)
+
+- `HELIX_STATE_DIR`, default `<log directory>/helix-state`, holds
+  `receipts.jsonl`, `used-approvals.json` and `sessions/<id>.json`.
+- An ACP session file records: session id, cwd, created timestamp,
+  status (`active` / `running` / `interrupted`), steps used so far, and
+  the ordered turns. It is written before each model call (status
+  `running`, user turn included) and after the reply. A process that
+  dies mid-task leaves `running` on disk; `session/load` marks it
+  `interrupted`, replays the turns, and continues from the same context.
+  Files are mode 0600 and replaced atomically.
+- Step counts persist with the session, so a resumed session cannot reset
+  its `HELIX_TASK_MAX_STEPS` budget.
+
 ## Dedup store
 
 - File: `HELIX_DEDUP_PATH`, default beside the log file

@@ -30,23 +30,41 @@ in the same repo is **not** implemented.
   (names only; see `docs/runtime-contract.md` for the full contract):
   `HELIX_NSEC_HEX` or `NIPAE_NSEC`, `HELIX_PUBKEY_HEX` or `NIPAE_OWNER`,
   plus `HELIX_CARD` and/or `HELIX_CARD_ID` for the card, and writable
-  `HELIX_LOG_PATH` / `HELIX_DEDUP_PATH` directories. OmniRouter base,
+  `HELIX_LOG_PATH` / `HELIX_DEDUP_PATH` directories. Optional:
+  `HELIX_STATE_DIR` (session state + receipts), `HELIX_RECEIPTS_PATH`,
+  `HELIX_TASK_MAX_STEPS`, `HELIX_TASK_MAX_SECONDS`. OmniRouter base,
   key file, and model remain code constants in `agent.py` (no env
   override exists yet); ACP uses the same LLM call path as DMs.
 
 ## Session mapping onto the existing contract
 
-- `session/new` → unique in-memory `sess_…` id. Sessions do not survive
-  a process restart (`loadSession: false` is advertised; no resume/list).
-- `session/prompt` turns are stored via the existing
+- `session/new` → unique `sess_…` id. Session state (cwd, ordered turns,
+  step count, status) is written to
+  `HELIX_STATE_DIR/sessions/<session_id>.json` (default
+  `<log directory>/helix-state/sessions/`, mode 0600), so a session
+  survives a process restart.
+- `loadSession: true` is advertised; `session/load` restores the session
+  from disk and replays its turns as `user_message_chunk` /
+  `agent_message_chunk` notifications before its `{}` response, per the
+  v1 spec. A session whose previous process died mid-prompt is marked
+  `interrupted` on load and continues from the persisted context — the
+  user turn written before the model call is not lost.
+- `session/prompt` turns are also stored via the existing
   `get_context`/`store_turn` path under the agent's own pubkey, i.e.
   slug `mem/card/<card_id>/conversations/<agent_pubkey>` with
-  `HELIX_CARD_ID` bare-id resolution — the OMO card namespace. ACP
-  history is therefore persistent across sessions/restarts but separate
-  from every DM sender's history.
+  `HELIX_CARD_ID` bare-id resolution — the OMO card namespace, so other
+  doors still recall ACP text. Per-session resume uses the on-disk
+  session state, not the RAM deque.
 - Event dedup does not apply to ACP turns (they are not Nostr events;
   JSON-RPC request ids are per-connection). The persisted dedup store
   is still loaded at import and otherwise unused in ACP mode.
+- Execution limits: a session is one task. `HELIX_TASK_MAX_STEPS` counts
+  prompts/actions across the session (persisted across restarts, so a
+  resumed session cannot reset its budget) and `HELIX_TASK_MAX_SECONDS`
+  bounds each model await. Every prompt stop writes a receipt to
+  `HELIX_RECEIPTS_PATH` (`completed`, `step_cap`, `time_cap`,
+  `cancelled`, `error`). A cap stop sends a plain agent text chunk and
+  completes the prompt with `stopReason: "refusal"`.
 - Prompts on one session are serialized; a `session/cancel`
   notification (or `$/cancel_request`) marks the turn cancelled: the
   reply is discarded (not stored, no chunk sent) and the prompt request
@@ -59,16 +77,18 @@ in the same repo is **not** implemented.
 
 ## Methods and errors
 
-Implemented: `initialize`, `session/new`, `session/prompt`,
-`session/cancel` (notification), `$/cancel_request` (notification),
-`session/update` notifications to the client.
+Implemented: `initialize`, `session/new`, `session/load`,
+`session/prompt`, `session/cancel` (notification),
+`$/cancel_request` (notification), `session/update` notifications to the
+client.
 
-Everything else (`session/load`, `session/resume`, `session/list`,
-`session/delete`, `session/set_*`, `authenticate`, `auth/*`, `logout`,
-`fs/*`, `terminal/*`, unknown methods) → JSON-RPC error `-32601`
-Method not found, matching the capabilities advertised in
-`initialize` (`loadSession: false`, no image/audio/embedded-context
-prompt content, no MCP transports, `authMethods: []`).
+Everything else (`session/resume`, `session/list`, `session/delete`,
+`session/set_*`, `authenticate`, `auth/*`, `logout`, `fs/*`,
+`terminal/*`, unknown methods) → JSON-RPC error `-32601` Method not
+found, matching the capabilities advertised in `initialize`
+(`loadSession: true`, no `sessionCapabilities.resume`, no
+image/audio/embedded-context prompt content, no MCP transports,
+`authMethods: []`).
 
 Error codes used (spec `error.mdx`): `-32700` parse error (id `null`),
 `-32600` request before `initialize`, `-32601` method not found,
@@ -86,17 +106,22 @@ any handshake. Prompt text is never logged.
 ## Tested handshake (tests/test_acp.py, LLM stubbed in-process only)
 
 1. client → `initialize` `{protocolVersion: 1, clientCapabilities: {}, clientInfo: {…}}`
-   agent → result `{protocolVersion: 1, agentCapabilities: {loadSession: false, promptCapabilities: {image: false, audio: false, embeddedContext: false}, mcpCapabilities: {http: false, sse: false}}, agentInfo: {name: "helix-agent", …}, authMethods: []}`
+   agent → result `{protocolVersion: 1, agentCapabilities: {loadSession: true, promptCapabilities: {image: false, audio: false, embeddedContext: false}, mcpCapabilities: {http: false, sse: false}}, agentInfo: {name: "helix-agent", …}, authMethods: []}`
 2. client → `session/new` `{cwd, mcpServers: []}` → result `{sessionId: "sess_…"}`
 3. client → `session/prompt` `{sessionId, prompt: [{type: "text", text: …}]}`
    agent → `session/update` notification `{sessionUpdate: "agent_message_chunk", content: {type: "text", text: <reply>}}`
    agent → result `{stopReason: "end_turn"}`
    and a memory write to `mem/card/helix-agent/conversations/<agent_pubkey>`
    (placeholder card id; with `HELIX_CARD_ID` set it is that bare id).
+4. restart case: kill the adapter mid-prompt, spawn a new process with
+   the same `HELIX_STATE_DIR`, `session/load {sessionId, cwd, mcpServers: []}`
+   → replayed `user_message_chunk`(s), then `{}`; the next
+   `session/prompt` sends the pre-crash user turn to the model as the
+   first message (same context), and the state file ends `active`.
 
 The suite also proves: unknown method `-32601`, unknown session
-`-32002`, cancel → `cancelled` with no chunk, bad identity `-32000`,
-bad card → startup exit.
+`-32002`, cancel → `cancelled` with no chunk, step-cap → `refusal` with
+receipts, bad identity `-32000`, bad card → startup exit.
 
 ## Honest limits — what the OpenBot side still needs
 
@@ -117,6 +142,7 @@ it still needs, on its side:
    `authenticate` flow for a client to drive.
 
 Not implemented here (would need spec-capability changes + tests):
-`session/load`/resume/list, image/audio/embedded prompt content,
+`session/resume`/list/close, image/audio/embedded prompt content,
 client filesystem/terminal requests, MCP server connections from
-`session/new`, and token-level streaming.
+`session/new`, and token-level streaming. Session state is per host: a
+different machine would need its `HELIX_STATE_DIR` carried over.
