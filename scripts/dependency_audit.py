@@ -32,6 +32,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENTS = REPO_ROOT / "requirements.txt"
 REQUIREMENTS_DEV = REPO_ROOT / "requirements-dev.txt"
 OSV_URL = "https://api.osv.dev/v1/query"
+#: A query that could not be answered. It is not an advisory: it means the
+#: check did not happen, which is a third outcome, never a pass.
+OSV_UNREACHABLE = "OSV-UNREACHABLE"
 
 #: Module name -> distribution name, where they differ.
 MODULE_TO_PACKAGE = {"PIL": "pillow", "yaml": "pyyaml", "bs4": "beautifulsoup4",
@@ -153,7 +156,7 @@ def osv_query(package: str, version: str) -> list[dict]:
         with urllib.request.urlopen(request, timeout=20, context=context) as response:
             return json.loads(response.read()).get("vulns", []) or []
     except Exception as exc:  # network or certificate problem
-        return [{"id": "OSV-UNREACHABLE", "summary": type(exc).__name__}]
+        return [{"id": OSV_UNREACHABLE, "summary": type(exc).__name__}]
 
 
 def fixed_versions(vuln: dict) -> list[str]:
@@ -182,8 +185,14 @@ def audit() -> dict:
                                "summary": (vuln.get("summary") or "")[:120],
                                "fixed": fixed_versions(vuln)})
     report["advisories"] = advisories
+    # Two questions, two fields. "ok" means nothing failed; "verified" means
+    # everything was actually checked. An unreachable OSV answers neither, so
+    # it must never be able to leave the report looking clean.
+    unchecked = [a for a in advisories if a["id"] == OSV_UNREACHABLE]
+    report["unchecked"] = sorted({a["package"] for a in unchecked})
+    report["verified"] = not unchecked
     report["ok"] = report["ok"] and not [a for a in advisories
-                                         if a["id"] != "OSV-UNREACHABLE"]
+                                         if a["id"] != OSV_UNREACHABLE]
     return report
 
 
@@ -194,6 +203,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     report = drift() if args.drift else audit()
+    if not report["ok"]:
+        verdict, code = "FAILED", 1
+    elif not report.get("verified", True):
+        verdict, code = "NOT VERIFIED", 3
+    else:
+        verdict, code = "ok", 0
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -205,15 +220,20 @@ def main(argv: list[str] | None = None) -> int:
         print("undeclared imports: %s" % (report["undeclared"] or "none"))
         print("declared but unused: %s" % (report["unused"] or "none"))
         if "advisories" in report:
-            if not report["advisories"]:
+            real = [a for a in report["advisories"] if a["id"] != OSV_UNREACHABLE]
+            if not real and report["verified"]:
                 print("advisories: 0")
-            for advisory in report["advisories"]:
+            for advisory in real:
                 print("ADVISORY %s %s %s%s"
                       % (advisory["id"], advisory["package"], advisory["version"],
                          " fixed in %s" % ", ".join(advisory.get("fixed") or [])
                          if advisory.get("fixed") else ""))
-        print("ok" if report["ok"] else "FAILED")
-    return 0 if report["ok"] else 1
+            # A skipped check is named, and it never prints "ok".
+            if not report["verified"]:
+                print("NOT VERIFIED: OSV unreachable, not checked: %s"
+                      % ", ".join(report["unchecked"]))
+        print(verdict)
+    return code
 
 
 if __name__ == "__main__":

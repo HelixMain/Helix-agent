@@ -9,10 +9,12 @@ never depends on OSV being reachable; `scripts/dependency_audit.py` does the
 real lookup when run by hand.
 """
 import importlib.util
+import io
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "dependency_audit.py"
@@ -110,14 +112,32 @@ class AdvisoryTests(unittest.TestCase):
     def test_an_unreachable_osv_does_not_read_as_a_clean_audit(self):
         original = audit_mod.osv_query
         audit_mod.osv_query = lambda package, version: [{
-            "id": "OSV-UNREACHABLE", "summary": "URLError"}]
+            "id": audit_mod.OSV_UNREACHABLE, "summary": "URLError"}]
         try:
             report = audit_mod.audit()
         finally:
             audit_mod.osv_query = original
-        # Reported, but not counted as an advisory that fails the build.
+        # Not an advisory that fails the build, but not a pass either: the
+        # check did not happen, so the report must say so instead of "ok".
         self.assertTrue(report["ok"])
-        self.assertEqual(report["advisories"][0]["id"], "OSV-UNREACHABLE")
+        self.assertFalse(report["verified"])
+        self.assertEqual(report["unchecked"], ["httpx", "websockets"])
+
+    def test_a_skipped_check_never_prints_ok_and_exits_three(self):
+        stub = {"declared_prod": {}, "declared_dev": {}, "undeclared": [],
+                "unused": [], "ok": True, "verified": False, "advisories": [],
+                "unchecked": ["httpx"]}
+        original = audit_mod.audit
+        audit_mod.audit = lambda: dict(stub)
+        try:
+            with mock.patch("sys.stdout", new=io.StringIO()) as out:
+                code = audit_mod.main([])
+        finally:
+            audit_mod.audit = original
+        text = out.getvalue()
+        self.assertEqual(code, 3)
+        self.assertIn("NOT VERIFIED", text)
+        self.assertNotIn("\nok\n", text)
 
 
 class RepositoryManifestTests(unittest.TestCase):

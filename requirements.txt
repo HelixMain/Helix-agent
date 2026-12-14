@@ -3,7 +3,7 @@
 # Pinned to the versions the suite and the live relay proof were verified
 # against. Update by re-running the audit, not by floating a minor.
 #
-# Audit: `scripts/dependency_audit.py` (OSV) — 2025-12-14, 0 known
+# Audit: `scripts/dependency_audit.py` (OSV) — 2026-12-14, 0 known
 # advisories for either pin or their transitive set.
 #
 # minipae is a sibling checkout, not a PyPI package (PYTHONPATH points at it),
