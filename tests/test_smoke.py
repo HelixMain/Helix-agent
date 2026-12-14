@@ -4,7 +4,7 @@ Run with the runtime venv that provides httpx/websockets/minipae:
     python -m unittest discover -s tests -v
 The compile/source checks also pass on a bare python3.
 """
-import json, os, pathlib, sys, tempfile, unittest
+import hashlib, json, os, pathlib, sys, tempfile, unittest
 from unittest.mock import AsyncMock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -297,6 +297,7 @@ class HandleEventTests(unittest.IsolatedAsyncioTestCase):
         agent.is_agent_voice_active = lambda: False
         agent.conversations.clear()
         agent._seen_event_ids.clear()
+        agent._load_persisted_dedup()
         agent._last_event_created_at = 0
 
     def tearDown(self):
@@ -420,13 +421,29 @@ class _FakeRelayWS:
 class HardeningTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._orig_seen_max = agent.DEDUP_MAX_EVENTS
+        self._orig_dedup_path = agent.DEDUP_PATH
+        agent.DEDUP_PATH = str(pathlib.Path(tempfile.mkdtemp(prefix="helix-dedup-test-")) / "seen.json")
         agent._seen_event_ids.clear()
+        agent._load_persisted_dedup()
         agent._last_event_created_at = 0
 
     def tearDown(self):
         agent.DEDUP_MAX_EVENTS = self._orig_seen_max
+        agent.DEDUP_PATH = self._orig_dedup_path
         agent._seen_event_ids.clear()
+        agent._load_persisted_dedup()
         agent._last_event_created_at = 0
+
+    def test_persisted_dedup_survives_simulated_restart(self):
+        raw_id = "restart-replay-event-42"
+        self.assertFalse(agent._is_duplicate_event(raw_id))
+        file_text = pathlib.Path(agent.DEDUP_PATH).read_text()
+        self.assertNotIn(raw_id, file_text)  # hashed IDs only, never raw IDs/bodies
+        self.assertIn(hashlib.sha256(raw_id.encode()).hexdigest(), file_text)
+        # Simulated restart: RAM dedup state lost, reload from disk only.
+        agent._seen_event_ids.clear()
+        self.assertEqual(agent._load_persisted_dedup(), 1)
+        self.assertTrue(agent._is_duplicate_event(raw_id))
 
     async def test_auth_rejection_stops_after_limit(self):
         calls = []

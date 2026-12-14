@@ -7,6 +7,7 @@ replies via omnirouter LLM, handles NIP-42 AUTH.
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -72,6 +73,9 @@ EVENT_MAX_AGE_SEC        = _env_int("HELIX_EVENT_MAX_AGE_SEC", 3600, minimum=0)
 EVENT_FUTURE_SKEW_SEC    = _env_int("HELIX_EVENT_FUTURE_SKEW_SEC", 300, minimum=0)
 DEDUP_MAX_EVENTS         = _env_int("HELIX_DEDUP_MAX_EVENTS", 1000)
 DEDUP_TTL_SEC            = _env_int("HELIX_DEDUP_TTL_SEC", 3600, minimum=0)
+# Persisted seen-ID store (hashed IDs only, never bodies/raw IDs).
+# Default sits beside the log file; override with HELIX_DEDUP_PATH.
+DEDUP_PATH               = os.environ.get("HELIX_DEDUP_PATH") or str(Path(LOG_PATH).parent / "helix-dedup.json")
 MAX_INFLIGHT_EVENTS      = _env_int("HELIX_MAX_INFLIGHT_EVENTS", 8)
 # Conversation memory in minipae (Round 3). Published contract
 # (OMO d04ecb3, via Bino): ONE namespace for all channels,
@@ -577,25 +581,73 @@ def build_dm_filter(since: int) -> dict:
 
 
 # ── Replay hardening: dedup, time window, bounded dispatch ───────────────────
-# In-process only (honest limit: dedup memory does not survive a process
-# restart; the time window + subscription-since overlap below bound the
-# replay window across restarts to EVENT_MAX_AGE_SEC).
+# Dedup survives restart within its TTL: seen IDs are recorded in memory
+# keyed by SHA-256 digest and persisted (digests + wall timestamps only,
+# bounded count/TTL) to DEDUP_PATH, reloaded at import. Past the TTL the
+# 1h event window above is the remaining guard — by then events are
+# stale-dropped anyway.
 _seen_event_ids: OrderedDict[str, float] = OrderedDict()
 _last_event_created_at: int = 0
 
 
-def _is_duplicate_event(event_id: str) -> bool:
-    now = time.monotonic()
-    expired = [eid for eid, ts in _seen_event_ids.items() if now - ts > DEDUP_TTL_SEC]
-    for eid in expired:
-        del _seen_event_ids[eid]
-    if event_id in _seen_event_ids:
-        _seen_event_ids.move_to_end(event_id)
+def _dedup_digest(event_id: str) -> str:
+    return hashlib.sha256(event_id.encode()).hexdigest()
+
+
+def _load_persisted_dedup() -> int:
+    _seen_event_ids.clear()
+    try:
+        data = json.loads(Path(DEDUP_PATH).read_text())
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    now = time.time()
+    entries = [
+        (float(ts), digest) for digest, ts in data.items()
+        if isinstance(digest, str) and len(digest) == 64
+        and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+        and 0 <= now - float(ts) <= DEDUP_TTL_SEC
+    ]
+    entries.sort()
+    for ts, digest in entries[-DEDUP_MAX_EVENTS:]:
+        _seen_event_ids[digest] = ts
+    return len(_seen_event_ids)
+
+
+def _save_persisted_dedup() -> bool:
+    try:
+        path = Path(DEDUP_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        entries = [(d, ts) for d, ts in _seen_event_ids.items() if now - ts <= DEDUP_TTL_SEC]
+        payload = {d: ts for d, ts in entries[-DEDUP_MAX_EVENTS:]}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload))
+        tmp.replace(path)
         return True
-    _seen_event_ids[event_id] = now
+    except OSError as exc:
+        log.warning("persisted dedup save failed path=%s: %s", DEDUP_PATH, type(exc).__name__)
+        return False
+
+
+def _is_duplicate_event(event_id: str) -> bool:
+    now = time.time()
+    expired = [d for d, ts in _seen_event_ids.items() if now - ts > DEDUP_TTL_SEC]
+    for d in expired:
+        del _seen_event_ids[d]
+    digest = _dedup_digest(event_id)
+    if digest in _seen_event_ids:
+        _seen_event_ids.move_to_end(digest)
+        return True
+    _seen_event_ids[digest] = now
     while len(_seen_event_ids) > DEDUP_MAX_EVENTS:
         _seen_event_ids.popitem(last=False)
+    _save_persisted_dedup()
     return False
+
+
+_load_persisted_dedup()
 
 
 def _is_stale_event(event: dict, now: float | None = None) -> bool:
