@@ -29,6 +29,7 @@ import provider_select
 import lifecycle
 import rate_limit
 import toolbelt
+import automation
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
@@ -85,6 +86,15 @@ DEDUP_TTL_SEC            = _env_int("HELIX_DEDUP_TTL_SEC", 3600, minimum=0)
 # Default sits beside the log file; override with HELIX_DEDUP_PATH.
 DEDUP_PATH               = os.environ.get("HELIX_DEDUP_PATH") or str(Path(LOG_PATH).parent / "helix-dedup.json")
 MAX_INFLIGHT_EVENTS      = _env_int("HELIX_MAX_INFLIGHT_EVENTS", 8)
+# Scheduler tick period for the relay-loop automation task (section 10).
+# Seconds between Scheduler.tick() passes; bounded so a bad env value can
+# neither busy-spin nor park the scheduler for a day.
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return min(hi, max(lo, float(os.environ.get(name, "") or default)))
+    except ValueError:
+        return default
+SCHEDULER_TICK_SECONDS   = _env_float("HELIX_SCHEDULER_TICK_SECONDS", 15.0, 0.05, 300.0)
 # Conversation memory in minipae (Round 3). Published contract
 # (OMO d04ecb3, via Bino): ONE namespace for all channels,
 # mem/card/<card_id> — memory_namespace_for(card_id) — the same
@@ -1398,6 +1408,37 @@ async def handle_event(ws, event: dict):
         log.error("Failed to send reply: %s", exc)
 
 
+# ── Automation scheduler task (rides the relay loop) ───────────────────────
+async def scheduler_tick_loop(*, scheduler=None, interval=None, stop=None):
+    """Run automation ticks for as long as the relay session lives.
+
+    One coalesced catch-up on start (``catch-up-coalesced-v1``: each
+    overdue interval/daily job runs once, never a burst), then a tick
+    every ``interval`` seconds. Blocking scheduler work runs in a
+    thread so a slow tool cannot stall DM handling. A scheduler error
+    is logged and the loop continues; one bad job never kills the relay.
+    """
+    scheduler = scheduler or automation.Scheduler()
+    period = min(300.0, max(0.05, float(
+        SCHEDULER_TICK_SECONDS if interval is None else interval)))
+    try:
+        runs = await asyncio.to_thread(scheduler.catch_up)
+        if runs:
+            log.info("Automation catch-up: %d coalesced run(s)", len(runs))
+    except Exception as exc:  # never let the scheduler kill the relay
+        log.error("ALERT: automation catch-up failed: %s", type(exc).__name__)
+    while stop is None or not stop.is_set():
+        await asyncio.sleep(period)
+        if stop is not None and stop.is_set():
+            break
+        try:
+            runs = await asyncio.to_thread(scheduler.tick)
+            if runs:
+                log.info("Automation tick: %d run(s)", len(runs))
+        except Exception as exc:
+            log.error("ALERT: automation tick failed: %s", type(exc).__name__)
+
+
 # ── WebSocket session ─────────────────────────────────────────────────────────
 async def run_agent():
     _require_keys()
@@ -1445,49 +1486,58 @@ async def run_agent():
         lifecycle.resume("relay-subscribed", agent=identity_hash()[:16])
         pending_auth = False
 
-        # ── Event loop ────────────────────────────────────────────────────
-        while True:
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=120.0)
-            except asyncio.TimeoutError:
-                log.debug("Sending keepalive ping")
+        # Scheduler task: catch-up on (re)connect, then periodic ticks.
+        scheduler_task = asyncio.create_task(scheduler_tick_loop())
+        try:
+            # ── Event loop ────────────────────────────────────────────────────
+            while True:
                 try:
-                    await ws.ping()
-                except Exception:
-                    raise
-                continue
+                    raw = await asyncio.wait_for(ws.recv(), timeout=120.0)
+                except asyncio.TimeoutError:
+                    log.debug("Sending keepalive ping")
+                    try:
+                        await ws.ping()
+                    except Exception:
+                        raise
+                    continue
 
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    log.warning("Non-JSON from relay (%d bytes)", len(raw))
+                    continue
+
+                if msg[0] == "EVENT" and len(msg) >= 3 and msg[1] == sub_id:
+                    await spawn_bounded_event(inflight, ws, msg[2])
+                elif msg[0] == "EOSE":
+                    log.info("EOSE — backlog done, listening for new DMs")
+                elif msg[0] == "NOTICE":
+                    log.info("NOTICE: %s", msg[1] if len(msg) > 1 else "(empty)")
+                elif msg[0] == "AUTH":
+                    # Mid-session challenge
+                    challenge = msg[1]
+                    log.info("Mid-session AUTH challenge received")
+                    auth_ev = minipae.build_auth_event(challenge, RELAY_AUTH_TAG, SK_BYTES)
+                    await ws.send(json.dumps(["AUTH", auth_ev]))
+                    pending_auth = True
+                elif msg[0] == "CLOSED":
+                    log.warning("Subscription CLOSED reason=%s", msg[1] if len(msg) > 1 else "?")
+                    break
+                elif msg[0] == "OK":
+                    accepted = len(msg) > 2 and msg[2] is True
+                    if pending_auth:
+                        pending_auth = False
+                        if not accepted:
+                            raise AuthRejectedError("relay rejected mid-session NIP-42 AUTH")
+                        log.info("Mid-session AUTH accepted by relay")
+                    else:
+                        log.debug("OK id=%s accepted=%s", str(msg[1])[:12] if len(msg) > 1 else "?", accepted)
+        finally:
+            scheduler_task.cancel()
             try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                log.warning("Non-JSON from relay (%d bytes)", len(raw))
-                continue
-
-            if msg[0] == "EVENT" and len(msg) >= 3 and msg[1] == sub_id:
-                await spawn_bounded_event(inflight, ws, msg[2])
-            elif msg[0] == "EOSE":
-                log.info("EOSE — backlog done, listening for new DMs")
-            elif msg[0] == "NOTICE":
-                log.info("NOTICE: %s", msg[1] if len(msg) > 1 else "(empty)")
-            elif msg[0] == "AUTH":
-                # Mid-session challenge
-                challenge = msg[1]
-                log.info("Mid-session AUTH challenge received")
-                auth_ev = minipae.build_auth_event(challenge, RELAY_AUTH_TAG, SK_BYTES)
-                await ws.send(json.dumps(["AUTH", auth_ev]))
-                pending_auth = True
-            elif msg[0] == "CLOSED":
-                log.warning("Subscription CLOSED reason=%s", msg[1] if len(msg) > 1 else "?")
-                break
-            elif msg[0] == "OK":
-                accepted = len(msg) > 2 and msg[2] is True
-                if pending_auth:
-                    pending_auth = False
-                    if not accepted:
-                        raise AuthRejectedError("relay rejected mid-session NIP-42 AUTH")
-                    log.info("Mid-session AUTH accepted by relay")
-                else:
-                    log.debug("OK id=%s accepted=%s", str(msg[1])[:12] if len(msg) > 1 else "?", accepted)
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
 
 
 # ── Reconnect loop: bounded retry, stop/alert on AUTH rejection ─────────────

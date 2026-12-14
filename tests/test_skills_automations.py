@@ -333,6 +333,54 @@ class AutomationTests(unittest.TestCase):
                  if r.get("receipt") == "automation-run"]
         self.assertEqual(saved[0]["reason"], "not-allowed")
 
+    def test_restart_catch_up_coalesced_once_no_secret_leak(self):
+        secret_text = "s3cr3t-catchup-99"
+        automation.create(self.record(
+            "ping", trigger={"kind": "interval", "every_seconds": 10},
+            action={"tool": "echo", "args": {"text": secret_text}}),
+            "owner-1", clock=lambda: 1000.0)
+        # Normal run at the first window, then the process stops.
+        self.assertEqual(len(automation.Scheduler().tick(1010.0)), 1)
+        # Restart 3.5 windows later: exactly one coalesced catch-up run
+        # (catch-up-coalesced-v1), recording 3 missed windows.
+        restarted = automation.Scheduler()
+        runs = restarted.catch_up(1045.0)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["via"], "catch-up")
+        self.assertEqual(runs[0]["decision"], "executed")
+        self.assertEqual(runs[0]["coalesced_missed"], 3)
+        self.assertEqual(runs[0]["coalescing_rule"], "catch-up-coalesced-v1")
+        # No burst and no replay: a second catch-up at the same time is empty.
+        self.assertEqual(restarted.catch_up(1045.0), [])
+        self.assertEqual(len(restarted.catch_up(1055.0)), 1)
+        raw = self.receipts.read_text()
+        self.assertNotIn(secret_text, raw)
+        self.assertNotIn("args", raw)
+
+    def test_schedule_catch_up_coalesced_once(self):
+        base = time.mktime((2026, 12, 14, 7, 0, 0, 0, 0, -1))
+        automation.create(
+            self.record("daily", trigger={"kind": "schedule", "at": "07:00"}),
+            "owner-1", clock=lambda: base - 60)
+        self.assertEqual(len(automation.Scheduler().tick(base + 1)), 1)
+        runs = automation.Scheduler().catch_up(base + 3 * 86400 + 1)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["via"], "catch-up")
+        self.assertEqual(runs[0]["coalesced_missed"], 3)
+
+    def test_consequential_flip_refused_at_run_time(self):
+        automation.create(self.record("ping"), "owner-1", clock=lambda: 0.0)
+        data = json.loads(self.config.read_text())
+        data["tools"]["echo"]["consequential"] = True
+        self.config.write_text(json.dumps(data))
+        runs = automation.Scheduler().tick(30.0)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["decision"], "refused")
+        self.assertEqual(runs[0]["reason"], "automation-consequential-refused")
+        saved = [r for r in read_receipts(self.receipts)
+                 if r.get("receipt") == "automation-run"]
+        self.assertEqual([r["decision"] for r in saved], ["refused"])
+
     def test_doors_wire_event_triggers(self):
         import inspect
         import agent
@@ -340,6 +388,93 @@ class AutomationTests(unittest.TestCase):
         self.assertIn('fire_event("dm"', inspect.getsource(agent.handle_event))
         source = inspect.getsource(acp_adapter)
         self.assertIn('fire_event("acp_prompt"', source)
+        self.assertIn("scheduler_tick_loop", inspect.getsource(agent.run_agent))
+
+
+@requires
+class RelaySchedulerTests(unittest.IsolatedAsyncioTestCase):
+    """(a) A running relay fires a 1s automation without external ticks."""
+
+    def setUp(self):
+        import asyncio as _asyncio  # noqa: F401  (keeps linters quiet)
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="helix-relay-sched-"))
+        self.config = self.tmp / "tools.json"
+        self.receipts = self.tmp / "receipts.jsonl"
+        self.config.write_text(json.dumps(base_config()))
+        self.env = mock.patch.dict(os.environ, {
+            "HELIX_TOOLS_CONFIG": str(self.config),
+            "HELIX_RECEIPTS_PATH": str(self.receipts),
+            "HELIX_STATE_DIR": str(self.tmp / "state"),
+            "HELIX_LOG_PATH": str(self.tmp / "helix-agent.log"),
+        }, clear=False)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    async def test_running_relay_fires_interval_twice_no_external_tick(self):
+        import asyncio
+        import agent as agent_mod
+        try:
+            from websockets.asyncio.server import serve as ws_serve
+        except ImportError:  # pragma: no cover
+            import websockets as _ws
+            ws_serve = _ws.serve
+        secret_text = "relay-sched-secret-7"
+        automation.create(
+            {"name": "ping",
+             "trigger": {"kind": "interval", "every_seconds": 1},
+             "action": {"tool": "echo", "args": {"text": secret_text}}},
+            "owner-1")
+
+        async def handler(ws):
+            await ws.send(json.dumps(["AUTH", "sched-challenge"]))
+            await asyncio.wait_for(ws.recv(), timeout=5)
+            await ws.send(json.dumps(["OK", "auth", True]))
+            await asyncio.wait_for(ws.recv(), timeout=5)  # REQ
+            await ws.send(json.dumps(["EOSE"]))
+            while True:  # hold the session open until the agent leaves
+                await ws.recv()
+
+        server = await ws_serve(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        saved = (agent_mod.RELAY_WS, agent_mod.SCHEDULER_TICK_SECONDS,
+                 agent_mod.SK_HEX, agent_mod.SK_BYTES,
+                 agent_mod.PUB_HEX, agent_mod.PUB_BYTES)
+        agent_mod.RELAY_WS = "ws://127.0.0.1:%d" % port
+        agent_mod.SCHEDULER_TICK_SECONDS = 0.1
+        agent_mod.SK_HEX = (1).to_bytes(32, "big").hex()
+        agent_mod.SK_BYTES = (1).to_bytes(32, "big")
+        agent_mod.PUB_HEX = minipae.pubkey_from_secret(1).hex()
+        agent_mod.PUB_BYTES = bytes.fromhex(agent_mod.PUB_HEX)
+        task = asyncio.create_task(agent_mod.run_agent())
+        try:
+            deadline = time.time() + 8.0
+            runs = []
+            while time.time() < deadline:
+                runs = [r for r in read_receipts(self.receipts)
+                        if r.get("receipt") == "automation-run"]
+                if len(runs) >= 2:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertGreaterEqual(len(runs), 2)
+            self.assertTrue(all(r["decision"] == "executed" for r in runs))
+            self.assertTrue(all(r["via"] == "tick" for r in runs))
+            raw = self.receipts.read_text()
+            self.assertNotIn(secret_text, raw)
+            self.assertNotIn("args", raw)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            server.close()
+            await server.wait_closed()
+            (agent_mod.RELAY_WS, agent_mod.SCHEDULER_TICK_SECONDS,
+             agent_mod.SK_HEX, agent_mod.SK_BYTES,
+             agent_mod.PUB_HEX, agent_mod.PUB_BYTES) = saved
 
 
 if __name__ == "__main__":

@@ -32,12 +32,18 @@ Every create/delete writes an owner-hashed receipt; every run writes one
 and decision only. Arguments and tool output never reach a receipt, and a
 secret-like argument must be a reference (``vault:``/``ref:``/``env:``).
 
+Restart catch-up rule (``catch-up-coalesced-v1``): on (re)start the
+relay calls :meth:`Scheduler.catch_up` once. Each overdue interval or
+daily automation then runs exactly once, however many windows were
+missed while down; the receipt records ``via="catch-up"`` and
+``coalesced_missed`` (the number of missed windows collapsed into that
+single run). Missed windows are never replayed individually.
+
 Honest limits (also in docs/runtime-contract.md): the scheduler is an
 in-process loop, not a daemon and not distributed; a process restart loses
 the tick it was waiting on (``last_run`` is persisted, so the next tick
-does not replay a missed run); event triggers only fire for doors wired in
-this repo; there is no catch-up for a schedule missed while the process
-was down.
+does not replay a missed run one by one; instead the coalesced catch-up
+above runs once); event triggers only fire for doors wired in this repo.
 """
 
 import hashlib
@@ -75,6 +81,7 @@ SECRET_KEYS = frozenset({
     "private_key", "nsec", "credential", "auth",
 })
 REFERENCE_PREFIXES = ("vault:", "ref:", "env:")
+COALESCING_RULE = "catch-up-coalesced-v1"
 
 
 class AutomationError(RuntimeError):
@@ -347,6 +354,25 @@ def _due(trigger: dict, now: float, last_run) -> bool:
     return False
 
 
+def _missed(trigger: dict, now: float, last_run) -> int:
+    """Missed windows collapsed into one run (catch-up-coalesced-v1)."""
+    if last_run is None:
+        return 1
+    elapsed = now - float(last_run)
+    if trigger.get("kind") == "interval":
+        every = int(trigger.get("every_seconds") or 0)
+        return max(1, int(elapsed // every)) if every else 1
+    if trigger.get("kind") == "schedule":
+        then = time.localtime(float(last_run))
+        today = time.localtime(now)
+        days = (time.mktime((today.tm_year, today.tm_mon, today.tm_mday,
+                             0, 0, 0, 0, 0, -1))
+                - time.mktime((then.tm_year, then.tm_mon, then.tm_mday,
+                               0, 0, 0, 0, 0, -1)))
+        return max(1, int(round(days / 86400)))
+    return 0
+
+
 class Scheduler:
     """One in-process scheduler; ``tick`` and ``fire_event`` run actions."""
 
@@ -356,7 +382,8 @@ class Scheduler:
         self.clock = clock
 
     # -- run one action ---------------------------------------------------
-    def _run(self, record: dict, now: float, event: str = "") -> dict:
+    def _run(self, record: dict, now: float, event: str = "",
+             via: str = "tick", missed: int = 0) -> dict:
         name = str(record.get("name", "?"))
         trigger = record.get("trigger") or {}
         action = record.get("action") or {}
@@ -365,21 +392,31 @@ class Scheduler:
         decision, reason, fault = "executed", "ok", ""
         try:
             registry = toolbelt.load_registry(self.path)
-            ok, payload = registry.execute(
-                tool_name, args,
-                receipts=str(self.receipts) if self.receipts else None)
-            if not ok:
-                decision = "refused"
-                reason = str(payload or "refused")
-                fault = toolbelt.fault_class(reason)
+            tool = registry.tools.get(tool_name)
+            if tool is not None and tool.consequential:
+                # Re-checked at run time too: a tool that became
+                # consequential after create must never run unattended.
+                decision, reason, fault = "refused", CODE_CONSEQUENTIAL, "refused"
+            else:
+                ok, payload = registry.execute(
+                    tool_name, args,
+                    receipts=str(self.receipts) if self.receipts else None)
+                if not ok:
+                    decision = "refused"
+                    reason = str(payload or "refused")
+                    fault = toolbelt.fault_class(reason)
         except Exception as exc:  # never let one job kill the loop
             decision, reason = "failed", "error:" + type(exc).__name__
         receipt = {
             "v": 1, "receipt": "automation-run", "automation": name,
             "trigger": str(trigger.get("kind", "")), "event": event,
+            "via": via,
             "action": tool_name, "decision": decision, "reason": reason,
             "fault": fault, "ts": round(now, 3),
         }
+        if missed > 1:
+            receipt["coalesced_missed"] = int(missed)
+            receipt["coalescing_rule"] = COALESCING_RULE
         runtime.append_receipt(receipt, path=self.receipts)
         return receipt
 
@@ -391,8 +428,7 @@ class Scheduler:
         _write(self.path, data)
 
     # -- due jobs ---------------------------------------------------------
-    def tick(self, now: float | None = None) -> list[dict]:
-        now = float(self.clock() if now is None else now)
+    def _tick_due(self, now: float, via: str) -> list[dict]:
         try:
             data = _read(self.path, required=False)
             records = _records(data)
@@ -408,7 +444,9 @@ class Scheduler:
                 continue
             if not _due(trigger, now, record.get("last_run")):
                 continue
-            runs.append(self._run(record, now))
+            # catch-up-coalesced-v1: one run for all missed windows.
+            missed = _missed(trigger, now, record.get("last_run"))
+            runs.append(self._run(record, now, via=via, missed=missed))
             record["last_run"] = round(now, 3)
             changed = True
         if changed:
@@ -417,6 +455,15 @@ class Scheduler:
             except AutomationError:
                 pass
         return runs
+
+    def tick(self, now: float | None = None) -> list[dict]:
+        return self._tick_due(float(self.clock() if now is None else now),
+                              "tick")
+
+    def catch_up(self, now: float | None = None) -> list[dict]:
+        """Restart catch-up: each overdue job runs once, coalesced."""
+        return self._tick_due(float(self.clock() if now is None else now),
+                              "catch-up")
 
     # -- event jobs -------------------------------------------------------
     def fire_event(self, event: str, identity: str = "", *,
@@ -437,7 +484,7 @@ class Scheduler:
                 continue
             if trigger.get("event") != event:
                 continue
-            runs.append(self._run(record, now, event=event))
+            runs.append(self._run(record, now, event=event, via="event"))
             record["last_run"] = round(now, 3)
             changed = True
         if changed:
@@ -455,7 +502,7 @@ class Scheduler:
             return None
         for record in _records(data):
             if isinstance(record, dict) and record.get("name") == name:
-                receipt = self._run(record, now, event="manual")
+                receipt = self._run(record, now, event="manual", via="manual")
                 record["last_run"] = round(now, 3)
                 try:
                     _write(self.path, data)

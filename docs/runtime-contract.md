@@ -844,7 +844,9 @@ has no implementation here) is refused as
 `action` is `{"tool","args"}` and must name a declared, allow-listed,
 **non-consequential** tool, so a consequential call is
 `automation-consequential-refused` and a revoked allow-list stops the
-next run (`not-allowed` in its receipt). Secret-like arguments
+next run (`not-allowed` in its receipt). Consequentiality is also
+re-checked at run time: a tool that becomes consequential after create
+is refused on the automation run, never executed unattended. Secret-like arguments
 (`password`, `token`, `secret`, `nsec`, ...) must be references beginning
 `vault:`, `ref:` or `env:`, else `automation-secret-inline`.
 
@@ -854,20 +856,30 @@ Create and delete are owner-only: `automation_owner` in config (or
 receipt with the owner **hash**, trigger kind and tool name. Records are
 bounded (`max_automations`, default 32, max 256) and writes are atomic
 0600. Every run writes one `automation-run` receipt (name, trigger,
-event, tool, decision, reason, fault, timestamp); arguments and tool
-output never enter a receipt.
+event, via (`tick`/`catch-up`/`event`/`manual`), tool, decision,
+reason, fault, timestamp); arguments and tool output never enter a
+receipt.
 
 ### Honest limits
 
-- **In-process scheduler.** `Scheduler.tick()` is a loop someone must
-  call; there is no daemon, no thread and no distributed scheduler. The
-  agent process does not yet run a tick loop itself, so today a long-lived
-  process needs an operator/supervisor to call `--automations tick` (or
-  the module) on an interval. Wiring a tick task into the relay loop is a
-  separate change.
-- **No catch-up.** `last_run` is persisted in the config, so a restart
-  does not replay an old interval or daily slot; a run missed while the
-  process was down is simply missed (no backfill).
+- **In-process scheduler, wired into the relay.** `run_agent` starts a
+  `scheduler_tick_loop` task for the life of each relay session: one
+  catch-up on (re)connect, then `Scheduler.tick()` every
+  `HELIX_SCHEDULER_TICK_SECONDS` seconds (default 15, bounded
+  0.05..300). Tick work runs in a thread so a slow tool cannot stall DM
+  handling. There is still no daemon, no distributed scheduler and no
+  cross-process coordination; `--automations tick` remains a manual
+  one-pass option.
+- **Restart catch-up is coalesced (`catch-up-coalesced-v1`).** On start,
+  each overdue interval or daily automation runs exactly once, however
+  many windows were missed while down; missed windows are never replayed
+  individually (no burst, no backfill). The run receipt records
+  `via: catch-up` and, when more than one window was missed,
+  `coalesced_missed` with the rule name. `last_run` is persisted in the
+  config, so a second catch-up at the same moment is a no-op. What a
+  catch-up cannot know: whether the missed action would still be wanted
+  (the world may have changed), and an automation whose `last_run` was
+  never recorded is treated as one missed window.
 - **Event triggers only from doors we own.** `dm` fires from the
   authenticated DM path after the rate gate; `acp_prompt` fires from an
   accepted ACP prompt. Kinds this repo does not receive never fire, and a
