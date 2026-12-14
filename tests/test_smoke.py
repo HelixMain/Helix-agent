@@ -558,5 +558,48 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run_agent()
 
 
+@requires_agent
+class RuntimeContractTests(unittest.TestCase):
+    def test_nipae_alias_decoders(self):
+        self.assertEqual(agent._hex_from_secret_env(minipae.nsec_encode(sec(2))), sec(2).hex())
+        self.assertEqual(agent._hex_from_secret_env(sec(2).hex()), sec(2).hex())
+        self.assertEqual(agent._hex_from_pubkey_env(minipae.npub_encode(minipae.pubkey_from_secret(2))), pub(2))
+        self.assertEqual(agent._hex_from_pubkey_env(pub(2)), pub(2))
+        with self.assertRaises(ValueError):
+            agent._hex_from_secret_env("nsec1invalidinvalid")
+
+    def test_subprocess_import_with_only_nipae_env(self):
+        import subprocess
+        env = dict(os.environ)
+        for name in ("HELIX_NSEC_HEX", "HELIX_PUBKEY_HEX", "HELIX_NPUB", "HELIX_MEMORY_RELAYS"):
+            env.pop(name, None)
+        tmp = tempfile.mkdtemp(prefix="helix-contract-test-")
+        env.update({
+            "NIPAE_NSEC": minipae.nsec_encode(sec(2)),
+            "NIPAE_OWNER": minipae.npub_encode(minipae.pubkey_from_secret(2)),
+            "NIPAE_RELAYS": "wss://example.invalid",
+            "HELIX_RELAY_WS": "ws://127.0.0.1:9/relay",
+            "HELIX_LOG_PATH": str(pathlib.Path(tmp) / "agent.log"),
+            "HELIX_DEDUP_PATH": str(pathlib.Path(tmp) / "seen.json"),
+            "HELIX_CARD": "",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        code = (
+            "import json, agent; "
+            "print(json.dumps({'pub': agent.PUB_HEX, 'sk_len': len(agent.SK_BYTES), "
+            "'relays': agent.MEMORY_RELAYS, 'relay_ws': agent.RELAY_WS, "
+            "'npub_derived': agent.NPUB.startswith('npub1')}))"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT),
+                                env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["pub"], pub(2))
+        self.assertEqual(payload["sk_len"], 32)
+        self.assertEqual(payload["relays"], ["wss://example.invalid"])
+        self.assertEqual(payload["relay_ws"], "ws://127.0.0.1:9/relay")
+        self.assertTrue(payload["npub_derived"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ import minipae
 
 # ── Config ────────────────────────────────────────────────────────────────────
 LOG_PATH        = os.environ.get("HELIX_LOG_PATH", "/opt/ares/ares_logs/helix-agent.log")
-RELAY_WS        = "wss://omokoda.duckdns.org:3443/relay"
+RELAY_WS        = os.environ.get("HELIX_RELAY_WS", "wss://omokoda.duckdns.org:3443/relay")
 RELAY_AUTH_TAG  = "wss://omokoda.duckdns.org:3443"   # no path in AUTH tag
 OMNIROUTER_BASE = "http://127.0.0.1:8300/v1"
 OMNIROUTER_KEY_FILE = "/opt/ares/.omniroute_key_swarm_orchestrator"
@@ -91,7 +91,10 @@ MAX_INFLIGHT_EVENTS      = _env_int("HELIX_MAX_INFLIGHT_EVENTS", 8)
 # HELIX_MEMORY=0 disables persistence (RAM fallback).
 MEMORY_ENABLED        = os.environ.get("HELIX_MEMORY", "1").lower() not in {"0", "false", "no"}
 _MEMORY_NAMESPACE_ENV = os.environ.get("HELIX_MEMORY_NAMESPACE", "")
-MEMORY_RELAYS         = [r.strip() for r in os.environ.get("HELIX_MEMORY_RELAYS", "").split(",") if r.strip()]
+# HELIX_MEMORY_RELAYS primary; NIPAE_RELAYS (OMO/OpenBot provisioning)
+# accepted as fallback for the minipae memory client only — the DM
+# relay above is HELIX_RELAY_WS, a separate setting.
+MEMORY_RELAYS         = [r.strip() for r in (os.environ.get("HELIX_MEMORY_RELAYS") or os.environ.get("NIPAE_RELAYS", "")).split(",") if r.strip()]
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 def _log_handlers() -> list[logging.Handler]:
@@ -112,17 +115,41 @@ log = logging.getLogger("helix-agent")
 # ── Keys ───────────────────────────────────────────────────────────────────────
 # Import-safe for tests/tools: running the agent (main/run_agent) still
 # fails fast when keys are missing, via _require_keys().
-SK_HEX   = os.environ.get("HELIX_NSEC_HEX", "")
-PUB_HEX  = os.environ.get("HELIX_PUBKEY_HEX", "")
+# Primary names are HELIX_NSEC_HEX/HELIX_PUBKEY_HEX (hex). OMO/OpenBot
+# provisioning aliases NIPAE_NSEC (bech32 nsec1… or hex) and NIPAE_OWNER
+# (npub1… or hex) are accepted as fallbacks only; invalid bech32 fails
+# closed at import. See docs/runtime-contract.md for the full contract.
+def _hex_from_secret_env(raw: str) -> str:
+    raw = (raw or "").strip()
+    if raw.startswith("nsec1"):
+        try:
+            return minipae.nsec_decode(raw).hex()
+        except Exception:
+            raise ValueError("NIPAE_NSEC/HELIX_NSEC_HEX: invalid nsec value") from None
+    return raw
+
+
+def _hex_from_pubkey_env(raw: str) -> str:
+    raw = (raw or "").strip()
+    if raw.startswith("npub1"):
+        try:
+            return minipae.npub_decode(raw).hex()
+        except Exception:
+            raise ValueError("NIPAE_OWNER/HELIX_PUBKEY_HEX: invalid npub value") from None
+    return raw
+
+
+SK_HEX   = os.environ.get("HELIX_NSEC_HEX") or _hex_from_secret_env(os.environ.get("NIPAE_NSEC", ""))
+PUB_HEX  = os.environ.get("HELIX_PUBKEY_HEX") or _hex_from_pubkey_env(os.environ.get("NIPAE_OWNER", ""))
 SK_BYTES = bytes.fromhex(SK_HEX) if SK_HEX else b""
 PUB_BYTES = bytes.fromhex(PUB_HEX) if PUB_HEX else b""
-NPUB     = os.environ.get("HELIX_NPUB", "?")
+NPUB     = os.environ.get("HELIX_NPUB") or (minipae.npub_encode(PUB_BYTES) if len(PUB_BYTES) == 32 else "?")
 
 
 def _require_keys() -> None:
     if not SK_HEX or not PUB_HEX:
         raise RuntimeError(
-            "HELIX_NSEC_HEX and HELIX_PUBKEY_HEX must be set to run helix-agent"
+            "HELIX_NSEC_HEX and HELIX_PUBKEY_HEX (or NIPAE_NSEC/NIPAE_OWNER) must be set to run helix-agent"
         )
 
 class AuthRejectedError(RuntimeError):
